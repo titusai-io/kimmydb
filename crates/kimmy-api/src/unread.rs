@@ -209,6 +209,18 @@ impl Left {
 /// that, or the stream of the request in HTTP/2, so no client can take what it has for the page.
 pub(crate) struct PageBody(Arc<Page>);
 
+impl Drop for PageBody {
+    /// Its client left, or has all of it. The system can keep the last piece from a client that is
+    /// gone for minutes, and that piece keeps no more room than it is long.
+    fn drop(&mut self) {
+        let left = lock(&self.0.state).left.take();
+        if let Some(Left { body, room, .. }) = left {
+            drop(body);
+            room.give_back();
+        }
+    }
+}
+
 impl HttpBody for PageBody {
     type Data = Bytes;
     type Error = axum::Error;
@@ -231,8 +243,10 @@ impl HttpBody for PageBody {
         {
             *piece = unsent::on_its_way(std::mem::take(piece), Arc::clone(room));
         }
-        if matches!(polled, Poll::Ready(None)) {
-            state.left = None;
+        if matches!(polled, Poll::Ready(None))
+            && let Some(left) = state.left.take()
+        {
+            left.room.give_back();
         }
         polled
     }

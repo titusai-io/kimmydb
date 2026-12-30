@@ -17,7 +17,7 @@
 //! so an unauthenticated caller is rejected by the transport rather than by
 //! twelve separate tools that each have to remember to check.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -25,7 +25,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use kimmy_api::request_memory::{self, Connection, Door};
 use kimmy_api::state::Auth;
-use kimmy_api::{RequestLimits, SharedState};
+use kimmy_api::{RequestLimits, RoomToSend, SharedState};
 use kimmy_auth::Principal;
 use kimmy_query::budget::Lease;
 use rmcp::service::RequestContext;
@@ -138,7 +138,9 @@ async fn authenticate(
             e.to_string(),
         )
     };
-    let Some(mut lease) = hold.take() else {
+    // Its room goes back when this function is left: the answer is counted then.
+    let Kept { lease, room: _room } = std::mem::take(&mut *hold.kept());
+    let Some(mut lease) = lease else {
         let sent = kimmy_api::count_until_sent(&state, body, from.client());
         return Ok(Response::from_parts(parts, sent.await.map_err(failed)?));
     };
@@ -157,18 +159,35 @@ async fn authenticate(
 /// the tool has returned, so a lease the tool dropped would leave an answer that a slow client
 /// does not read held by nothing.
 #[derive(Clone, Default)]
-pub(crate) struct AnswerHold(Arc<Mutex<Option<Lease>>>);
+pub(crate) struct AnswerHold(Arc<Mutex<Kept>>);
+
+/// The lease of an answer, and its room among what waits to be sent until it is counted there.
+#[derive(Default)]
+struct Kept {
+    lease: Option<Lease>,
+    room: Option<RoomToSend>,
+}
 
 impl AnswerHold {
-    fn take(&self) -> Option<Lease> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn of(ctx: &RequestContext<RoleServer>) -> Option<&Self> {
+        ctx.extensions.get::<http::request::Parts>()?.extensions.get::<Self>()
     }
 
     /// Keep `lease` until the response to the request of `ctx` has been sent.
     pub(crate) fn keep(ctx: &RequestContext<RoleServer>, lease: Option<Lease>) {
-        let parts = ctx.extensions.get::<http::request::Parts>();
-        if let Some(hold) = parts.and_then(|parts| parts.extensions.get::<Self>()) {
-            *hold.0.lock().unwrap_or_else(PoisonError::into_inner) = lease;
+        if let Some(hold) = Self::of(ctx) {
+            hold.kept().lease = lease;
+        }
+    }
+
+    /// Keep `room` until the response to the request of `ctx` is there and is counted itself.
+    pub(crate) fn keep_room(ctx: &RequestContext<RoleServer>, room: RoomToSend) {
+        if let Some(hold) = Self::of(ctx) {
+            hold.kept().room = Some(room);
         }
     }
 }

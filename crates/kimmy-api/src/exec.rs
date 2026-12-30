@@ -1192,7 +1192,7 @@ pub(crate) fn json_counted(
         let body = pages.unsent().send_document(text.into_one(), rooms.large, client);
         return json_response_of(length, body);
     }
-    json_bytes_response(pages.small().send_small(text.into_one(), rooms.small, client))
+    json_bytes_response(pages.small().send(text.into_one(), rooms.small, client))
 }
 
 pub(crate) fn json_bytes_response(body: impl Into<axum::body::Bytes>) -> axum::response::Response {
@@ -1271,11 +1271,12 @@ async fn find_response_inner(
         .into());
     }
 
-    let small = state.page_memory().turn_of_small(client).await;
     // Attempt the single-snapshot inline covered exact-key fast path when all
     // cheap preconditions hold. Any parse error on query parameters skips the
     // fast path so missing collections still report `404` ahead of `400`.
     let mut pre_resolved: Option<kimmy_storage::Resolved> = None;
+    let (small, unsent) = (state.page_memory().small(), state.page_memory().unsent());
+    let mut rooms = Rooms::default();
     // It is read once, also where the fast path then does not serve it.
     let filter = parse_filter_by_id(params.filter.take());
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
@@ -1289,9 +1290,13 @@ async fn find_response_inner(
         && !covers_are_charged(asked.len(), limit)
     {
         let continuable = skip == 0;
+        // On a worker, so no more pages than there are workers are made past the bound.
+        if !small.has_room(client) {
+            rooms.small = small.turn(client, crate::limits::ANSWER_CHUNK_BYTES).await;
+        }
         // Where its connection has no room, only a small page is made here.
         let over = std::cell::Cell::new(false);
-        let held = if state.page_memory().unsent().has_room(client) {
+        let held = if unsent.has_room(client) {
             Held::new(state.page_memory())
         } else {
             Held::small(state.page_memory(), &over)
@@ -1363,7 +1368,6 @@ async fn find_response_inner(
                     explain: None,
                 };
                 behind.write(&mut text)?;
-                let rooms = Rooms { small, large: None };
                 return Ok(find_text_response(
                     state,
                     text,
@@ -1404,14 +1408,14 @@ async fn find_response_inner(
     // where the filter asks for nothing but a few `_id`s.
     //
     // What waits to be sent has a bound as well (ADR-326), and is asked for with the permit in hand:
-    // no more pages are made past it than there are permits. Who waits for that has no permit.
-    let (unsent, mut room) = (state.page_memory().unsent(), None);
+    // no more pages are made past it than there are permits. Who waits for that has no permit, and
+    // of the two kinds of room it does not keep the one while it waits for the other.
     let by_id = plan::choose_primary_key(&prepared.filter);
     let _permit = loop {
         if let Some(keys) = &by_id {
             // On a worker there are as many at one time as there are workers.
             if !is_read_inline(keys, &prepared.filter, prepared.asked.len()) {
-                room = unsent.room_now(client, crate::unsent::TURN_BYTES);
+                rooms.large = unsent.room_now(client, crate::unsent::TURN_BYTES);
             }
             break None;
         }
@@ -1420,11 +1424,15 @@ async fn find_response_inner(
             .acquire()
             .await
             .map_err(|_| ApiError::internal("walk permit semaphore closed"))?;
-        if room.is_some() || unsent.has_room(client) {
+        if rooms.small.is_none() && !small.has_room(client) {
+            drop((permit, rooms.large.take()));
+            rooms.small = small.turn(client, crate::limits::ANSWER_CHUNK_BYTES).await;
+        } else if rooms.large.is_none() && !unsent.has_room(client) {
+            drop((permit, rooms.small.take()));
+            rooms.large = Some(unsent.turn(client, crate::unsent::TURN_BYTES).await);
+        } else {
             break Some(permit);
         }
-        drop(permit);
-        room = Some(unsent.turn(client, crate::unsent::TURN_BYTES).await);
     };
 
     let (stamps, explain) = (params.stamps, params.explain);
@@ -1433,22 +1441,29 @@ async fn find_response_inner(
     let find = |held: Held<'_>| {
         execute_find(state, &resolved, &prepared, Made::Text, COVERS_IN_A_BODY, held)
     };
-    let found = if by_id.is_some() && room.is_none() && !unsent.has_room(client) {
-        // A few documents by their `_id`: they are small as a rule, and then nothing waits.
-        let over = std::cell::Cell::new(false);
-        match find(Held::small(state.page_memory(), &over)) {
-            Err(_) if over.get() => None,
-            found => Some(found?),
+    let output = loop {
+        let found = if by_id.is_some() && rooms.large.is_none() && !unsent.has_room(client) {
+            // A few documents by their `_id`: they are small as a rule, and then nothing waits.
+            let over = std::cell::Cell::new(false);
+            match find(Held::small(state.page_memory(), &over)) {
+                Err(_) if over.get() => None,
+                found => Some(found?),
+            }
+        } else {
+            Some(find(Held::new(state.page_memory()))?)
+        };
+        let Some(output) = found else {
+            rooms.small = None;
+            rooms.large = Some(unsent.turn(client, crate::unsent::TURN_BYTES).await);
+            continue;
+        };
+        // Only now it is known how long it is. A scan is not done twice for that: it asked before.
+        let length = output.text.len();
+        if by_id.is_none() || rooms.small.is_some() || small.has_room_for(client, length) {
+            break output;
         }
-    } else {
-        Some(find(Held::new(state.page_memory()))?)
-    };
-    let output = match found {
-        Some(output) => output,
-        None => {
-            room = Some(unsent.turn(client, crate::unsent::TURN_BYTES).await);
-            find(Held::new(state.page_memory()))?
-        }
+        drop((output, rooms.large.take()));
+        rooms.small = small.turn(client, length).await;
     };
     let FindOutput { mut text, count, page_stamps, stats, next, page, mut covers, .. } = output;
     let behind = Behind {
@@ -1464,7 +1479,7 @@ async fn find_response_inner(
         drop(page_stamps);
         covers.release(listed);
     }
-    Ok(find_text_response(state, text, page, covers, Rooms { small, large: room }, client))
+    Ok(find_text_response(state, text, page, covers, rooms, client))
 }
 
 /// The answer of a `find`. It is in pieces, and what it takes is held until it has been sent, as
@@ -1489,7 +1504,7 @@ fn find_text_response(
             json_response_of(length, pages.unsent().send(body, rooms.large, client))
         }
         None => {
-            let answer = pages.small().send_small(body.into_one(), rooms.small, client);
+            let answer = pages.small().send(body.into_one(), rooms.small, client);
             json_bytes_response(match covers {
                 Some(covers) => crate::unsent::on_its_way(answer, covers),
                 None => answer,
@@ -1915,18 +1930,24 @@ async fn get_doc_response_inner(
     };
 
     let asked = covers.unwrap_or_default();
-    let mut rooms = Rooms { small: state.page_memory().turn_of_small(client).await, large: None };
+    let (small, unsent) = (state.page_memory().small(), state.page_memory().unsent());
+    let mut rooms = Rooms::default();
     loop {
-        let read = read_doc(state, db, coll, (id, &doc_id), asked, &mut rooms.large, client)?;
-        let bytes = match read {
+        // What it has goes back before it waits for the other, or for all of it.
+        match read_doc(state, db, coll, (id, &doc_id), asked, &mut rooms.large, client)? {
             Read::Made(answer) => {
-                return doc_response(state, answer, covers.is_some(), rooms, client);
+                let length = answer.1.len();
+                if rooms.small.is_some() || small.has_room_for(client, length) {
+                    return doc_response(state, answer, covers.is_some(), rooms, client);
+                }
+                drop((answer, rooms.large.take()));
+                rooms.small = small.turn(client, length).await;
             }
-            Read::NoRoom(bytes) => bytes,
-        };
-        // What it has goes back before it waits for all of it.
-        drop(rooms.large.take());
-        rooms.large = Some(state.page_memory().unsent().turn(client, bytes).await);
+            Read::NoRoom(bytes) => {
+                drop(std::mem::take(&mut rooms));
+                rooms.large = Some(unsent.turn(client, bytes).await);
+            }
+        }
     }
 }
 

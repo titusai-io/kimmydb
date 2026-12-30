@@ -593,7 +593,8 @@ impl KimmyMcp {
         };
         let (db, coll) = (&args.database, &args.collection);
         // A connection with much that is not sent waits before the work, as over REST.
-        let _room = kimmy_api::room_to_send(&self.state, crate::auth::client(&ctx)).await;
+        let room = kimmy_api::room_to_send(&self.state, crate::auth::client(&ctx)).await;
+        AnswerHold::keep_room(&ctx, room);
         let answer = exec::find_value_held(&self.state, &auth, db, coll, params, written);
         // What the documents take, and what is made of them, is held until the answer has been
         // sent.

@@ -809,61 +809,153 @@ async fn a_text_much_longer_than_its_document_has_room_for_all_of_it() {
     assert!(state.page_memory().unsent().has_room(None));
 }
 
+/// Documents of 60 KB, one of 200 KB, and memory in which all connections may have 1 MiB of small
+/// answers that wait, one alone half of that, and a connection 512 KiB of larger ones.
+fn with_small_and_large(dir: &tempfile::TempDir) -> SharedState {
+    let docs: Vec<_> = (0..4)
+        .map(|i| doc! { "_id": i, "t": i, "s": "x".repeat(if i == 3 { 200_000 } else { 60_000 }) })
+        .collect();
+    let (state, _) = stored(dir, &docs);
+    state.engine.create_collection("app", "empty").unwrap();
+    with_pages(&state, 4 << 20)
+}
+
+/// A read for the client at `port`: of a small answer by `_id`, in a `find` by that, by the key of an
+/// index, and by a scan, and of a large one by `_id` and by a scan.
+async fn read_by(state: SharedState, path: usize, port: u16) -> axum::response::Response {
+    let client = Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    let asked = match path {
+        0 | 4 => {
+            let id = if path == 0 { "1" } else { "3" };
+            let read = get_doc_response(&state, &root(), "app", "orders", id, None, client).await;
+            return read.unwrap();
+        }
+        1 => json!({ "filter": { "_id": 1 } }),
+        2 => json!({ "filter": { "t": 1 }, "limit": 4 }),
+        3 => json!({ "filter": { "s": { "$ne": "y" } }, "limit": 1 }),
+        _ => json!({ "filter": { "s": { "$ne": "y" } } }),
+    };
+    find_response(&state, &root(), "app", "orders", params(&asked), client).await.unwrap()
+}
+
+const SOON: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Small answers have a bound of their own for each connection, on every path by which they are read,
 /// and wait for no larger ones. A connection that has none goes on whatever the others have.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn small_answers_that_are_not_sent_have_a_bound_of_their_own() {
     let dir = tempfile::tempdir().unwrap();
-    let docs: Vec<_> = (0..4)
-        .map(|i| doc! { "_id": i, "t": i, "s": "x".repeat(if i == 3 { 200_000 } else { 60_000 }) })
-        .collect();
-    let (state, _) = stored(&dir, &docs);
-    // Of small ones a connection may have 256 KiB, all of them 1 MiB, and of larger ones 512 KiB.
-    let state = with_pages(&state, 4 << 20);
-    let client = |port: u16| Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
-    let read = |path: usize, port| {
-        let state = state.clone();
-        async move {
-            let of = client(port);
-            let asked = match path {
-                0 => {
-                    return get_doc_response(&state, &root(), "app", "orders", "1", None, of).await;
-                }
-                1 => json!({ "filter": { "_id": 1 } }),
-                2 => json!({ "filter": { "t": 1 }, "limit": 4 }),
-                3 => json!({ "filter": { "s": { "$ne": "y" } }, "limit": 1 }),
-                _ => {
-                    return get_doc_response(&state, &root(), "app", "orders", "3", None, of).await;
-                }
-            };
-            find_response(&state, &root(), "app", "orders", params(&asked), of).await
-        }
-    };
-    let soon = std::time::Duration::from_secs(20);
+    let state = with_small_and_large(&dir);
+    let read = |path, port| read_by(state.clone(), path, port);
     // The larger ones of a connection are over their bound, and its small ones are read.
     let mut unread = Vec::new();
-    for path in [4, 4, 4, 0, 1, 2, 2, 0] {
-        let answer = tokio::time::timeout(soon, read(path, 1)).await.expect("it does not wait");
-        unread.push(answer.unwrap());
+    for path in [4, 4, 4, 0, 1, 2, 2, 0, 0, 1, 2, 0] {
+        unread.push(tokio::time::timeout(SOON, read(path, 1)).await.expect("it does not wait"));
     }
     let waits: Vec<_> = (0..4).map(|path| tokio::spawn(read(path, 1))).collect();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(waits.iter().all(|read| !read.is_finished()), "five of 60 KB are more than its bound");
+    assert!(waits.iter().all(|read| !read.is_finished()), "nine of 60 KB are more than half");
 
     // Others go on, also where all of them together have more than their bound.
     let mut others = Vec::new();
     for port in 2..24 {
-        let answer = tokio::time::timeout(soon, read(usize::from(port) % 4, port)).await;
-        others.push(answer.expect("it has nothing that waits").unwrap());
+        let answer = tokio::time::timeout(SOON, read(usize::from(port) % 4, port)).await;
+        others.push(answer.expect("it has nothing that waits"));
     }
-    assert!(!state.page_memory().small().has_room(client(1)));
+    assert!(state.page_memory().small().held() > 1 << 20);
     drop(others);
     assert!(waits.iter().all(|read| !read.is_finished()));
 
     drop(unread);
     for answer in waits {
-        let answer = tokio::time::timeout(soon, answer).await.expect("its turn").unwrap().unwrap();
+        let answer = tokio::time::timeout(SOON, answer).await.expect("its turn").unwrap();
         let text = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
         assert!((60_000..65_536).contains(&text.len()), "{}", text.len());
     }
+    assert_eq!(state.page_memory().small().held(), 0);
+}
+
+/// Reads that wait for room of the larger answers keep none of the small ones from their connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_answers_do_not_wait_behind_reads_that_wait_for_larger_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = with_small_and_large(&dir);
+    let read = |path, port| read_by(state.clone(), path, port);
+    let mut large = Vec::new();
+    for _ in 0..3 {
+        large.push(tokio::time::timeout(SOON, read(4, 1)).await.expect("it does not wait"));
+    }
+    // The connection has all of its room of small ones, so whoever comes now waits for that first.
+    let mut small = Vec::new();
+    while state.page_memory().small().has_room(Some(([127, 0, 0, 1], 1).into())) {
+        small.push(tokio::time::timeout(SOON, read(0, 1)).await.expect("it does not wait"));
+    }
+    // A scan does not know how long its answer is, and waits with the larger ones.
+    let waits = [3, 4, 5].into_iter().cycle().take(40);
+    let mut waits: Vec<_> = waits.map(|path| tokio::spawn(read(path, 1))).collect();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(small);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    for path in (0..3).cycle().take(20) {
+        let answer = tokio::time::timeout(SOON, read(path, 1)).await;
+        drop(answer.expect("its client has read all that is small"));
+    }
+    assert!(waits.iter().all(|read| !read.is_finished()), "they wait still");
+    assert_eq!(state.page_memory().small().held(), 0);
+    drop(large);
+    while !waits.is_empty() {
+        let next = tokio::time::timeout(SOON, futures::future::select_all(waits));
+        let (answer, _, others) = next.await.expect("their turn");
+        drop(answer.unwrap());
+        waits = others;
+    }
+}
+
+/// Scans that come at one moment and wait for their permits pass the bound of the small answers by
+/// no more than the permits are, and when nobody reads their answers, all others have theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_scans_that_nobody_reads_stops_no_other_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = with_small_and_large(&dir);
+    let permits = u32::try_from(state.walk_permits.available_permits()).unwrap();
+    let all = state.walk_permits.acquire_many(permits).await.unwrap();
+    let burst: Vec<_> =
+        (0..300).map(|nth| tokio::spawn(read_by(state.clone(), 3, 1 + nth % 3))).collect();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(all);
+    let end = std::time::Instant::now() + SOON;
+    // Nobody reads those that are made. It is over when no more are.
+    let mut made = 0;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = burst.iter().filter(|read| read.is_finished()).count();
+        if now == made && now >= 3 {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "{now} of them were made");
+        made = now;
+    }
+    // Each connection may begin one with nothing, and what is at work ends.
+    let most = (1 << 20) + (3 + permits as usize) * crate::limits::ANSWER_CHUNK_BYTES;
+    let held = state.page_memory().small().held();
+    assert!(held <= most, "{held} bytes of {made} answers with {permits} permits");
+
+    for port in 4..30 {
+        let beside = async {
+            for path in 0..4 {
+                drop(read_by(state.clone(), path, port).await);
+            }
+            let client = Some(([127, 0, 0, 1], port).into());
+            let (auth, asked) = (root(), params(&json!({})));
+            drop(find_response(&state, &auth, "app", "empty", asked, client).await.unwrap());
+        };
+        tokio::time::timeout(SOON, beside).await.expect("it waits for nobody else");
+    }
+    for read in &burst {
+        read.abort();
+    }
+    for read in burst {
+        drop(read.await);
+    }
+    assert_eq!(state.page_memory().small().held(), 0);
 }

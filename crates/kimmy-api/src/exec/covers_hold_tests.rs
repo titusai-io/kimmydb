@@ -75,8 +75,35 @@ fn sent(state: &SharedState, params: FindParams) -> Result<(Value, usize), ApiEr
         let length: usize = length.parse().unwrap();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(body.len(), length);
+        let answer = serde_json::from_slice(&body).unwrap();
+        // It is sent when the connection lets go of the last of its bytes, and not when it has them.
+        drop(body);
         assert_eq!(state.aggregate_memory().pool().used(), 0, "given back when it has been sent");
-        Ok((serde_json::from_slice(&body).unwrap(), held))
+        Ok((answer, held))
+    })
+}
+
+/// What the pool holds of an answer whose client leaves: before that, and after it, with none of it
+/// taken and with a piece on its way.
+fn left(state: &SharedState, covers: &str, way: &Value) -> [(usize, usize); 2] {
+    use http_body_util::BodyExt;
+
+    let used = || state.aggregate_memory().pool().used();
+    tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap().block_on(async {
+        let mut held = [(0, 0); 2];
+        for (piece_taken, held) in held.iter_mut().enumerate() {
+            let params = params(covers, way.clone());
+            let answer =
+                find_response(state, &root(), "app", "orders", params, None).await.unwrap();
+            let mut body = answer.into_body();
+            let piece = if piece_taken == 1 { body.frame().await } else { None };
+            assert_eq!(piece.is_some(), piece_taken == 1);
+            held.0 = used();
+            drop(body);
+            drop(piece);
+            held.1 = used();
+        }
+        held
     })
 }
 
@@ -107,6 +134,7 @@ fn the_answers_to_covers_are_charged_for_each_stamp_and_document_and_held_until_
         let enough = with_memory(&state, most, most);
         let (answer, held) = sent(&enough, params(&covers, way.clone())).unwrap();
         assert_eq!(held, written, "{way}");
+        assert_eq!(left(&enough, &covers, &way), [(written, 0); 2], "{way}");
         let lists = answer["covers"].as_array().unwrap();
         assert_eq!((lists.len(), answer["documents"].as_array().unwrap().len()), (page, page));
         for list in lists {

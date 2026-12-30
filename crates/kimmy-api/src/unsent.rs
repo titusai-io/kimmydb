@@ -9,7 +9,7 @@
 //!
 //! An answer of one piece ([`ANSWER_CHUNK_BYTES`]) is not counted there, and a read that gives such a
 //! one by `_id` or by the key of an index does not wait for larger ones, whatever else its connection
-//! has not read. Such answers have an account of their own ([`Unsent::of_small`]).
+//! has not read. Such answers have an account of their own ([`Small`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -24,12 +24,12 @@ use tokio::sync::oneshot;
 use crate::limits::{ANSWER_CHUNK_BYTES, HeldBody};
 use crate::unread::Unread;
 
+mod small;
+pub(crate) use small::Small;
+
 /// What a read of a page has until its answer is there: as much as a page may take before the
 /// account of the pages counts it.
 pub(crate) const TURN_BYTES: usize = 1024 * 1024;
-
-/// An answer of so many bytes is not counted at all: it is about what its request takes besides.
-const TOO_SMALL_TO_COUNT: usize = 4 * 1024;
 
 /// How often those that wait look for answers that nobody reads any more.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -44,8 +44,6 @@ struct Inner {
     all: usize,
     /// What one of them may have.
     of_one: usize,
-    /// What all may have before one that has nothing waits as well.
-    past: usize,
     /// As in `state`, to be read without the lock.
     held: AtomicUsize,
     state: Mutex<State>,
@@ -116,24 +114,6 @@ impl Inner {
 
     fn has_room(&self, state: &State, client: Option<SocketAddr>) -> bool {
         state.held < self.all && self.has_its_own(state, client)
-            || state.held < self.past && Self::has_nothing(state, client)
-    }
-
-    /// The next to have its turn after `client` gave something back.
-    fn next(
-        &self,
-        state: &mut State,
-        client: Option<SocketAddr>,
-    ) -> Option<(u64, Option<SocketAddr>)> {
-        if state.held < self.all {
-            return state.ready.pop_first();
-        }
-        if state.held >= self.past || !Self::has_nothing(state, client) {
-            return None;
-        }
-        let at = *state.of_each.get(&client)?.line.first_key_value()?.0;
-        state.ready.remove(&at);
-        Some((at, client))
     }
 
     /// After a change of what `client` has or of who waits on it: whether its first is ready.
@@ -176,7 +156,9 @@ impl Inner {
             state.full_since = None;
         }
         let mut go = Vec::new();
-        while let Some((at, client)) = self.next(&mut state, client) {
+        while state.held < self.all
+            && let Some((at, client)) = state.ready.pop_first()
+        {
             let waits = state.of_each.get_mut(&client).and_then(|of| of.line.remove(&at));
             if let Some(waits) = waits {
                 self.add(&mut state, client, waits.bytes);
@@ -196,21 +178,10 @@ impl Unsent {
     /// `all` for all connections, and `of_one` for each of them. A read begins while there is less,
     /// so there can be more by its answer, and one can always begin where there is nothing.
     pub(crate) fn new(all: usize, of_one: usize) -> Self {
-        Self::up_to(all, of_one, all)
-    }
-
-    /// The account of the answers of one piece. A connection that has none that waits is not kept from
-    /// its next one by what others have, as long as all have less than twice `all`. So whoever reads
-    /// one answer after the other does not wait here.
-    pub(crate) fn of_small(all: usize, of_one: usize) -> Self {
-        Self::up_to(all, of_one, 2 * all)
-    }
-
-    fn up_to(all: usize, of_one: usize, past: usize) -> Self {
-        let (all, of_one, past) = (all.max(1), of_one.max(1), past.max(1));
+        let (all, of_one) = (all.max(1), of_one.max(1));
         let (held, state, answers) = Default::default();
         let looked = (Instant::now(), true).into();
-        Self(Arc::new(Inner { all, of_one, past, held, state, answers, looked }))
+        Self(Arc::new(Inner { all, of_one, held, state, answers, looked }))
     }
 
     /// Whether a read for `client` may begin now.
@@ -344,21 +315,6 @@ impl Unsent {
         }
     }
 
-    /// `answer`, of one piece, as bytes that are counted here until the last of them is written.
-    /// `room` is what its read waited for, if it did.
-    pub(crate) fn send_small(
-        &self,
-        answer: Bytes,
-        room: Option<Room>,
-        client: Option<SocketAddr>,
-    ) -> Bytes {
-        if answer.len() <= TOO_SMALL_TO_COUNT {
-            return answer;
-        }
-        let room = self.room_of(answer.len(), room, client);
-        on_its_way(answer, room)
-    }
-
     /// How many answers lost their room because their clients did not read them.
     pub(crate) fn taken_back(&self) -> u64 {
         self.0.answers.taken_back()
@@ -394,7 +350,7 @@ pub(crate) fn on_its_way(piece: Bytes, room: impl Send + 'static) -> Bytes {
 #[derive(Debug, Default)]
 pub(crate) struct Rooms {
     /// Of the account of the answers of one piece.
-    pub(crate) small: Option<Room>,
+    pub(crate) small: Option<small::Room>,
     /// Of that of the larger ones.
     pub(crate) large: Option<Room>,
 }
@@ -619,6 +575,15 @@ mod tests {
         assert!(body.frame().await.unwrap().is_err());
         drop(piece);
         assert_eq!(unsent.held(), (0, 0));
+
+        // The client left, and the system keeps what it cannot send: no more than that is counted.
+        let mut body = unsent.send(answer(1), None, at(1));
+        let piece = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!((piece.len(), unsent.held().0), (ANSWER_CHUNK_BYTES, TURN_BYTES));
+        drop(body);
+        assert_eq!(unsent.held().0, ANSWER_CHUNK_BYTES);
+        drop(piece);
+        assert_eq!(unsent.held(), (0, 0));
     }
 
     /// Where all the room is with connections that took their answers and do not send them, none can
@@ -655,33 +620,5 @@ mod tests {
         assert!(tokio::time::timeout(minute, &mut third).await.is_err(), "up to twice as much");
         drop((room, taken, stuck, own, third));
         assert_eq!(unsent.held(), (0, 0));
-    }
-
-    /// Of small answers a connection that has none has its next one, whatever the others have, up to
-    /// twice the bound. One that has some waits for the bounds.
-    #[tokio::test]
-    async fn who_has_no_small_answer_that_waits_does_not_wait() {
-        const ONE: usize = ANSWER_CHUNK_BYTES;
-        let small = Unsent::of_small(2 * ONE, ONE);
-        let send = |port| small.send_small(vec![b'x'; ONE].into(), None, at(port));
-        assert_eq!(
-            small.send_small(vec![b'x'; TOO_SMALL_TO_COUNT].into(), None, at(1)).len(),
-            4096
-        );
-        assert_eq!(small.held().0, 0, "the smallest are not counted");
-        let (first, second) = (send(1), send(2));
-        assert!(!small.has_room(at(1)) && small.has_room(at(3)));
-        let mut waits = Box::pin(small.turn(at(1), ONE));
-        assert!(come(&mut waits).is_none());
-        let third = send(3);
-        // All of it is taken still, and this one has nothing any more.
-        drop(first);
-        let room = come(&mut waits).expect("its turn");
-        let fourth = send(4);
-        assert_eq!(small.held().0, 4 * ONE);
-        assert!(!small.has_room(at(5)), "twice the bound");
-        drop((second, third, fourth, room));
-        assert_eq!(small.held(), (0, 0));
-        assert!(small.0.state().of_each.is_empty());
     }
 }

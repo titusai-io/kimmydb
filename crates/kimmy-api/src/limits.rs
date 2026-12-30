@@ -230,7 +230,7 @@ pub struct PageMemory {
     /// What waits to be sent and is not counted here, since it is too small for it.
     unsent: crate::unsent::Unsent,
     /// The answers that are too small for that too.
-    small: crate::unsent::Unsent,
+    small: crate::unsent::Small,
 }
 
 /// How a page words a refusal.
@@ -253,8 +253,8 @@ const LARGE_WRITE_REMEDY: &str = "keep the parts of a large document in document
 impl PageMemory {
     /// `bytes` for all pages, which one page may have while no other needs any, and `beside` them
     /// what a write may take without asking. The pages that are not counted here may have half as much
-    /// waiting to be sent, and those of one connection an eighth. Answers of one piece may have half
-    /// of either beside that (ADR-326).
+    /// waiting to be sent, and those of one connection an eighth. Answers of one piece may have a
+    /// quarter beside that (ADR-326).
     pub fn new(bytes: usize, beside: usize) -> Self {
         let named = kimmy_query::budget::Named {
             memory: "memory for pages of documents and large writes",
@@ -266,7 +266,7 @@ impl PageMemory {
         let take_back: kimmy_query::budget::TakeBack = Box::new(move |bytes| of.take_back(bytes));
         let pool = kimmy_query::budget::MemoryPool::named(bytes, named, Some(take_back));
         let unsent = crate::unsent::Unsent::new(bytes / 2, bytes / 8);
-        let small = crate::unsent::Unsent::of_small(bytes / 4, bytes / 16);
+        let small = crate::unsent::Small::new(bytes / 4);
         Self { pool, beside, unread, unsent, small }
     }
 
@@ -299,20 +299,8 @@ impl PageMemory {
     }
 
     /// Those of one piece, which wait for no larger ones.
-    pub(crate) fn small(&self) -> &crate::unsent::Unsent {
+    pub(crate) fn small(&self) -> &crate::unsent::Small {
         &self.small
-    }
-
-    /// Wait until the connection of `client` has room for a small answer. It has some as a rule, and
-    /// then nothing is counted before the answer is there.
-    pub(crate) async fn turn_of_small(
-        &self,
-        client: Option<std::net::SocketAddr>,
-    ) -> Option<crate::unsent::Room> {
-        if self.small.has_room(client) {
-            return None;
-        }
-        Some(self.small.turn(client, ANSWER_CHUNK_BYTES).await)
     }
 
     /// From how many bytes on a page is a large one.
@@ -728,18 +716,33 @@ impl HttpBody for InPieces {
 }
 
 /// Room for one more answer to `client` ([`crate::unsent`]), waited for where there is none. For a
-/// read whose answer another crate makes, which drops the room when the read is done: the answer is
-/// counted by [`count_until_sent`].
+/// read whose answer another crate makes: it may be a small one or a large one, so there is room for
+/// either. It is to be kept until the answer has been counted ([`count_until_sent`]).
 pub async fn room_to_send(
     state: &crate::state::AppState,
     client: Option<std::net::SocketAddr>,
-) -> impl Send + use<> {
-    let pages = state.page_memory();
-    let (small, unsent) = (pages.turn_of_small(client).await, pages.unsent());
-    let has_room = unsent.has_room(client);
-    let large =
-        if has_room { None } else { Some(unsent.turn(client, crate::unsent::TURN_BYTES).await) };
-    crate::unsent::Rooms { small, large }
+) -> RoomToSend {
+    let (small, unsent) = (state.page_memory().small(), state.page_memory().unsent());
+    let mut large = None;
+    // Whoever waits for one of the two does not keep the other meanwhile.
+    loop {
+        if !small.has_room(client) {
+            large = None;
+        }
+        let of_small = small.turn(client, ANSWER_CHUNK_BYTES).await;
+        large = large.or_else(|| unsent.room_now(client, crate::unsent::TURN_BYTES));
+        if large.is_some() {
+            return RoomToSend { _rooms: crate::unsent::Rooms { small: of_small, large } };
+        }
+        drop(of_small);
+        large = Some(unsent.turn(client, crate::unsent::TURN_BYTES).await);
+    }
+}
+
+/// What [`room_to_send`] waited for. Dropped, it goes to who waits.
+#[derive(Debug)]
+pub struct RoomToSend {
+    _rooms: crate::unsent::Rooms,
 }
 
 /// `body`, which is complete already and is held by no lease, as one that is counted among what
@@ -755,7 +758,7 @@ pub async fn count_until_sent(
         return Ok(pages.unsent().send(HeldBody::from_chunks(chunks, None), None, client));
     }
     let answer = ChunkedBody::from_chunks(chunks).into_one();
-    Ok(axum::body::Body::from(pages.small().send_small(answer, None, client)))
+    Ok(axum::body::Body::from(pages.small().send(answer, None, client)))
 }
 
 async fn chunks_of(mut body: axum::body::Body) -> Result<Vec<Bytes>, axum::Error> {
