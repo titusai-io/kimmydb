@@ -2965,6 +2965,7 @@ fn join_passes(earlier: SyncOutcome, later: SyncOutcome) -> SyncOutcome {
         count_repair,
         peer_catching_up: _,
         horizon_deferred: _,
+        pull_set_aside: _,
         writer_wait,
     } = earlier;
     SyncOutcome {
@@ -3001,6 +3002,8 @@ fn join_passes(earlier: SyncOutcome, later: SyncOutcome) -> SyncOutcome {
         count_repair: count_repair || later.count_repair,
         peer_catching_up: later.peer_catching_up,
         horizon_deferred: later.horizon_deferred,
+        // As with a later pass that was set aside whole: an earlier one of the contact did pull.
+        pull_set_aside: false,
         writer_wait: writer_wait + later.writer_wait,
     }
 }
@@ -3104,7 +3107,7 @@ where
                 &clock,
             )
             .await?;
-            let deferred = later.horizon_deferred;
+            let deferred = later.horizon_deferred || later.pull_set_aside;
             joined = join_passes(joined, later);
             if deferred {
                 stalls.reached_candidates = reached;
@@ -4327,6 +4330,10 @@ where
     };
     match repair {
         Some(repair) if stalls.goes_beside_the_pull(their_node) => {
+            if stalls.window_has_the_round(their_node, clock) {
+                return repair_window(engine, stream, &opened, repair, true, probe, stalls, clock)
+                    .await;
+            }
             pull_then_repair(engine, stream, &opened, repair, probe, stalls, clock).await
         }
         repair => {
@@ -4373,6 +4380,12 @@ struct Step {
 /// it could raise, and a scoped snapshot grants no coverage (ADR-152). Nor is it recorded that the hole is filled, but
 /// by the end of the repair, in memory. A restart in the middle therefore finds on disk the position its pulls earned
 /// and no sign of the repair; the check finds the difference again, and the repair starts from the floor again.
+///
+/// **Whatever the pull is answered, the repair has its window**, in this round or the next. It goes on behind a pull that
+/// stopped, at a collection this member has no record of or an entry it cannot take yet, and behind one that was set
+/// aside (ADR-224). Behind one that failed, or left no time or no connection for a window, it cannot, and then the next
+/// round is the window's alone: a pull that fails every time would otherwise be the end of the repair as well. The one
+/// answer it waits for is the peer's whole state, which brings the collection.
 #[allow(clippy::too_many_arguments)]
 async fn pull_then_repair<S>(
     engine: &Engine,
@@ -4392,7 +4405,10 @@ where
     let check = probe.is_some() && !stalls.checked_beside.contains(&node);
     let step = Step { repair: None, beside: true, check };
     stalls.whole_pull_done = false;
+    // Where the pull does not come back.
+    stalls.owe_a_window(node, true);
     let mut pulled = pull_step(engine, stream, opened, step, probe.clone(), stalls, clock).await?;
+    stalls.owe_a_window(node, false);
     if pulled.divergent.is_some() {
         stalls.checked_beside.insert(node);
     }
@@ -4427,19 +4443,26 @@ where
         mark(&mut pulled);
         return Ok(pulled);
     }
-    // Where the pull was set aside, or a whole-database pull has begun, or the round goes on for another reason, or the
-    // connection has been quiet too long, the repair waits for the next round, and that is not held against it.
-    if pulled.horizon_deferred
-        || stalls.goes_on
-        || !pulled.exhausted && stalls.whole_pull_held(node)
-        || clock.quiet_too_long()
-    {
+    // Where a whole-database pull has begun, or the round goes on for another reason, the repair waits, and that is not
+    // held against it. So it does where the connection has been quiet too long, or a link is so slow that the pull has
+    // left no time for a window: then that has the next round to itself.
+    let left = (opened.snapshot_deadline + SNAPSHOT_PAGE_RESERVE + clock.applying())
+        .saturating_duration_since(Instant::now());
+    let no_room = clock.quiet_too_long() || left < stalls.window_took(node);
+    if no_room || stalls.goes_on || !pulled.exhausted && stalls.whole_pull_held(node) {
+        stalls.owe_a_window(node, no_room);
         stalls.replay_waiting(node);
         return Ok(pulled);
     }
+    // What is set aside is the snapshot of the whole database, so that another member may serve this one first. The
+    // repair asks this peer, and for one collection: it is not set aside (ADR-224).
+    let set_aside = pulled.horizon_deferred;
     let check = pulled.exhausted && pulled.divergent.is_none();
-    let step = Step { repair: Some(repair), beside: false, check };
-    let repaired = pull_step(engine, stream, opened, step, probe, stalls, clock).await?;
+    // One that runs out of the round's time behind the pull has the next round to itself. No more than the next: where it
+    // fails there too, the pull has the round after. Nor where the pull is still owed its second ask.
+    stalls.owe_a_window(node, !set_aside);
+    let repaired =
+        repair_window(engine, stream, opened, repair, check, probe, stalls, clock).await?;
     let (exhausted, truncated) = (pulled.exhausted, pulled.truncated);
     let stood = (pulled.peer, pulled.behind_ms, pulled.lag_ms);
     let checked = Checked::take(&mut pulled);
@@ -4448,11 +4471,42 @@ where
     joined.truncated |= truncated;
     checked.put_back(&mut joined);
     mark(&mut joined);
+    if set_aside {
+        joined.pull_set_aside = true;
+        // The contact is asked again in any case, and not before the tick's others.
+        stalls.goes_on = false;
+    }
     if joined.peer.is_none() {
         // The repair went to another kind of pull before it asked for anything.
         (joined.peer, joined.behind_ms, joined.lag_ms) = stood;
     }
     Ok(joined)
+}
+
+/// One window of a count repair: of its replay, or the pages of its snapshot for one interval.
+#[allow(clippy::too_many_arguments)]
+async fn repair_window<S>(
+    engine: &Engine,
+    stream: &mut S,
+    opened: &Opened,
+    repair: (CollectionId, Repair),
+    check: bool,
+    probe: Option<DivergenceProbe>,
+    stalls: &mut PeerStalls,
+    clock: &RoundClock,
+) -> Result<SyncOutcome, ProtocolError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (asked, applying) = (Instant::now(), clock.applying());
+    let step = Step { repair: Some(repair), beside: false, check };
+    let outcome = pull_step(engine, stream, opened, step, probe, stalls, clock).await?;
+    if let Some(repairs) = stalls.repairs.get_mut(&opened.node) {
+        repairs.window_owed = false;
+        repairs.window_took =
+            asked.elapsed().saturating_sub(clock.applying().saturating_sub(applying));
+    }
+    Ok(outcome)
 }
 
 /// Whether a cut digest compared `collection` and found the same documents on both sides: every key the two do not agree
@@ -5033,6 +5087,18 @@ where
                 clock.applied_for(started.elapsed());
             }
             applied.map_err(|e| from_storage(e, ProtocolError::Malformed))?;
+            #[cfg(test)]
+            if repair.is_none() {
+                match test_hooks::AFTER_A_PULL.with(|then| then.get()) {
+                    test_hooks::AfterAPull::GoesOn => {}
+                    test_hooks::AfterAPull::Fails => {
+                        return Err(ProtocolError::Malformed("a failure of the pull alone".into()));
+                    }
+                    test_hooks::AfterAPull::IsQuietTooLong => {
+                        clock.quiet.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
             #[cfg(test)]
             if test_hooks::fails_after_apply(peer) {
                 return Err(ProtocolError::Malformed("a failure injected after the apply".into()));
@@ -5767,9 +5833,11 @@ pub const FROZEN_CONTACTS: u32 = 3;
 /// Contacts alone are no measure of a stop. A member that applies a large batch, or that is short of processor time,
 /// moves its position when the batch is done, and another member with a short interval has three contacts with it in
 /// that time: it read the peer as frozen, compared a count the peer was about to bring up to date, and planned a replay
-/// of the whole collection for a member that was only behind. A minute, because a round is over in less: a peer that
-/// pulls at all has moved in it. A peer that has stopped for good, which is what the rule is for, is found a minute
-/// after it stopped.
+/// of the whole collection for a member that was only behind. A minute is more than a round of a member that keeps up
+/// takes. It is no proof of a stop: a round's limit does not count the member's own applies, and one that applies a
+/// batch or builds an index for longer than a minute is still read as frozen. The replay that follows then is for
+/// nothing, and ends early once the member has caught up; it does not hold up what the member writes (`pull_then_repair`).
+/// A peer that has stopped for good, which is what the rule is for, is found a minute after it stopped.
 pub const FROZEN_AFTER: Duration = Duration::from_secs(60);
 
 /// Where a peer stands against this node, as of the contact just opened
@@ -6229,6 +6297,9 @@ struct RoundClock {
     /// `false` once a late/unread frame may still arrive on the stream (e.g.
     /// `ReplayServed::OutOfStep`), preventing reuse in a peer stream pool.
     stream_in_step: std::sync::atomic::AtomicBool,
+    /// Quiet too long whatever the time.
+    #[cfg(test)]
+    quiet: std::sync::atomic::AtomicBool,
 }
 
 impl Default for RoundClock {
@@ -6239,6 +6310,8 @@ impl Default for RoundClock {
             heard: parking_lot::Mutex::new(Instant::now()),
             heard_any: std::sync::atomic::AtomicBool::new(false),
             stream_in_step: std::sync::atomic::AtomicBool::new(true),
+            #[cfg(test)]
+            quiet: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -6271,6 +6344,10 @@ impl RoundClock {
     /// page's, a window's, the divergence check), since any of them may follow a
     /// long one.
     fn quiet_too_long(&self) -> bool {
+        #[cfg(test)]
+        if self.quiet.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
         self.heard.lock().elapsed() >= self.reuse_within
     }
 }
@@ -6824,6 +6901,13 @@ struct Repairs {
     active: Option<(CollectionId, Repair)>,
     /// Where the replay in progress ends, from its first window on ([`PeerStalls::replay_until`]).
     active_until: Option<Hlc>,
+    /// The replays set aside for the fetch of a collection that a pull stopped at: the end each had, and its rounds
+    /// without progress. Where it goes on from is in `queued`, with the replay (ADR-324).
+    set_aside: BTreeMap<CollectionId, (Option<Hlc>, u32)>,
+    /// How long the peer took over the last window of the repair in progress, and whether the next one has a round to
+    /// itself: the last found no room behind the pull, or one of the two did not come back (ADR-324).
+    window_took: Duration,
+    window_owed: bool,
     /// Consecutive rounds the repair in progress has been handed out for
     /// without making progress — a round that failed, or a snapshot round
     /// that applied no page. Counted when the next round opens, from
@@ -6858,6 +6942,19 @@ struct Repairs {
     /// it would expire in seconds during exactly the backlog a repair must
     /// not be competing with for the tick's budget.
     counted: bool,
+}
+
+impl Repairs {
+    /// The collection a pull stopped at because this member has no record of it, while its fetch is queued.
+    fn unknown_fetch(&self) -> Option<CollectionId> {
+        self.snapshot_origins
+            .iter()
+            .filter(|(_, origin)| **origin == SnapshotOrigin::UnknownFetch)
+            .map(|(collection, _)| *collection)
+            .find(|collection| {
+                self.queued.get(&(*collection, RepairKind::Count)) == Some(&Repair::Snapshot)
+            })
+    }
 }
 
 /// Contacts with a peer after which a collection repaired against it may be
@@ -8679,6 +8776,11 @@ impl PeerStalls {
         if exempt_from_cooldown {
             repairs.done.remove(&(collection, kind));
         }
+        if kind == RepairKind::Count {
+            // A new repair takes nothing over from one of the collection that was planned before it.
+            repairs.set_aside.remove(&collection);
+            repairs.snapshot_origins.remove(&collection);
+        }
         repairs.queued.insert((collection, kind), repair);
         // Record only: filled only where a round observer is set; nothing planned changes.
         if self.recording {
@@ -9151,7 +9253,11 @@ impl PeerStalls {
         if ordinary && matches!(repairs.active, Some((_, Repair::Converge | Repair::Definitions))) {
             return None;
         }
-        if peer_catching_up && matches!(repairs.active, Some((_, Repair::Replay { .. }))) {
+        let fetch = repairs.unknown_fetch();
+        if peer_catching_up
+            && fetch.is_none()
+            && matches!(repairs.active, Some((_, Repair::Replay { .. })))
+        {
             return None;
         }
         // A repair handed out on the previous round and neither advanced
@@ -9192,6 +9298,16 @@ impl PeerStalls {
                 }
             }
         }
+        // The pull stops at that collection again until it is here, and what the peer wrote after it waits. So its fetch
+        // goes before a replay, which goes on after it from where it was, to where it was to end (ADR-324). It cannot
+        // keep the replay from ending: it is planned by a pull, and the round of a pull has a window of the replay.
+        if fetch.is_some()
+            && let Some((collection, replay @ Repair::Replay { .. })) = repairs.active
+        {
+            repairs.active = None;
+            repairs.set_aside.insert(collection, (repairs.active_until, repairs.stalled));
+            repairs.queued.insert((collection, RepairKind::Count), replay);
+        }
         if repairs.active.is_none() {
             // A document (Converge) repair waits while a whole-database pull is pending
             // for this peer: the in-memory progress holds one entry per peer, and the two
@@ -9199,7 +9315,8 @@ impl PeerStalls {
             let whole_pending = self.snapshots.get(&peer).is_some_and(|progress| {
                 progress.scope().is_none() && !progress.is_complete() && progress.pages() > 0
             });
-            let keys: Vec<_> = repairs.queued.keys().copied().collect();
+            let mut keys: Vec<_> = repairs.queued.keys().copied().collect();
+            keys.sort_by_key(|(collection, _)| Some(*collection) != fetch);
             let mut next = None;
             for (collection, kind) in keys {
                 // A document or definition repair waits for the whole-database pull, and for
@@ -9232,9 +9349,14 @@ impl PeerStalls {
             }
             repairs.active =
                 next.and_then(|key| repairs.queued.remove(&key).map(|repair| (key.0, repair)));
-            repairs.stalled = 0;
+            let left = match repairs.active {
+                Some((collection, Repair::Replay { .. })) => repairs.set_aside.remove(&collection),
+                _ => None,
+            };
+            (repairs.active_until, repairs.stalled) = left.unwrap_or_default();
             repairs.advanced = false;
-            repairs.active_until = None;
+            repairs.window_took = Duration::ZERO;
+            repairs.window_owed = false;
             repairs.tally = Tally::default();
             repairs.left_ids.clear();
             repairs.definitions = Default::default();
@@ -9516,6 +9638,9 @@ impl PeerStalls {
                     .into_iter()
                     .filter(|kind| {
                         let removed = repairs.queued.remove(&(collection, *kind)).is_some();
+                        if *kind == RepairKind::Count {
+                            repairs.set_aside.remove(&collection);
+                        }
                         if removed && *kind != RepairKind::Count {
                             repairs.cuts.remove(&collection);
                             repairs.limits.remove(&collection);
@@ -9638,6 +9763,26 @@ impl PeerStalls {
             },
             _ => false,
         })
+    }
+
+    /// Say whether the window of the repair under way against `peer` is owed a round to itself.
+    fn owe_a_window(&mut self, peer: NodeId, owed: bool) {
+        if let Some(repairs) = self.repairs.get_mut(&peer) {
+            repairs.window_owed = owed;
+        }
+    }
+
+    /// Whether the window of the repair under way against `peer` has this round to itself, asked once for each round. Not
+    /// where a whole-database pull is part-way, which brings the collection, and not on a connection that was quiet too
+    /// long before it.
+    fn window_has_the_round(&mut self, peer: NodeId, clock: &RoundClock) -> bool {
+        let owed = self.repairs.get_mut(&peer).is_some_and(|r| std::mem::take(&mut r.window_owed));
+        owed && !self.whole_pull_held(peer) && !clock.quiet_too_long()
+    }
+
+    /// How long `peer` took over the last window of the repair under way, as an estimate of the next.
+    fn window_took(&self, peer: NodeId) -> Duration {
+        self.repairs.get(&peer).map_or(Duration::ZERO, |repairs| repairs.window_took)
     }
 
     /// Whether a whole-database pull from `peer` is part-way.
@@ -11126,7 +11271,17 @@ pub(crate) mod test_hooks {
         }
     }
 
+    /// What becomes of an ordinary pull once its window is applied. Not of a repair's.
+    #[derive(Clone, Copy)]
+    pub enum AfterAPull {
+        GoesOn,
+        Fails,
+        IsQuietTooLong,
+    }
+
     thread_local! {
+        pub static AFTER_A_PULL: std::cell::Cell<AfterAPull> =
+            const { std::cell::Cell::new(AfterAPull::GoesOn) };
         /// A shorter first-reply bound for a test that cannot wait ten seconds.
         pub static FIRST_REPLY: std::cell::Cell<Option<std::time::Duration>> =
             const { std::cell::Cell::new(None) };

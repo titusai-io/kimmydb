@@ -2318,13 +2318,14 @@ back onto the cluster.
 snapshot` is logged whenever a pull completes, whether it was the whole database
 or the one collection of a repair, so on its own it does not say which. The
 `WARN` that names the cause — `behind the peer's retention horizon; falling back
-to a snapshot` — is logged only when no repair is already in flight, so it marks
-the first way in and not the second: a repair that was re-serving a peer's oplog,
-found its window below that peer's horizon and fell back to the whole database
-logs the completion line alone. The `WARN` is therefore sufficient and not
-necessary. **Where it appears, compare that member's collection list against one
-that stayed up and drop anything only it holds** — and do the same on suspicion
-for a member that has been repairing against a peer over many rounds, because
+to a snapshot` — is logged by a pull of what is new, also by the one that goes
+before the window of a repair in each round ([ADR-324](decisions.md)), and not by
+the repair itself: one that was re-serving a peer's oplog, found its window below
+that peer's horizon and fell back to the whole database logs the completion line
+alone. The `WARN` is therefore sufficient and not necessary. **Where it appears,
+compare that member's collection list against one that stayed up and drop anything
+only it holds** — and do the same on suspicion for a member that has been
+repairing against a peer over many rounds, because
 nothing will have named that one. Recorded rather than closed
 ([ADR-155](decisions.md)).
 
@@ -2694,9 +2695,11 @@ and a member that has stopped does not. The minute is there because three
 contacts are over in three seconds with a short `cluster.sync_interval_secs`,
 and a member that builds an index or is short of processor time takes longer
 than that for one round. Up to 0.76.0 its peers took it for stopped, found its
-count apart and replayed its whole oplog for nothing. The peer's own local writes do not
-count as movement, and neither does this node's own progress; only the
-peer processing more of an origin it trails does.
+count apart and replayed its whole oplog for nothing. One that takes more than a
+minute can still be taken for stopped. The replay is for nothing then too, but it
+does not hold up what that member writes. The peer's own local writes do not count
+as movement, and neither does this node's own progress; only the peer processing
+more of an origin it trails does.
 
 **The same holds the other way round: this node behind the peer**
 ([ADR-168](decisions.md)). This node reads its own count once per tick,

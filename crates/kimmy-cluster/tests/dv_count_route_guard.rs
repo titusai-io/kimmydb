@@ -233,6 +233,8 @@ async fn an_unequal_count_delete_is_mended_by_the_count_half_through_its_replay_
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RoundReport>();
     let mut config =
         ReplicationConfig::new(vec![SeedSource::Static(vec![a.addr])], SECRET.into(), b.addr);
+    // The maker is gone, so A stands behind B for good. The contacts alone say so here, not the minute (ADR-324).
+    config.frozen_after = Duration::ZERO;
     config.sync_interval = Duration::from_millis(100);
     config.discovery_interval = Duration::from_millis(100);
     config.record_rounds_for_tests = true;

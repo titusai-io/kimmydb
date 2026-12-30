@@ -4451,8 +4451,11 @@ async fn a_count_divergence_on_a_frozen_peer_is_found_and_the_frozen_member_repo
 }
 
 /// A document that is really missing, through the loop (ADR-324): the count finds it, a replay of ten windows brings it, and
-/// what the peer writes while that goes on is here two ticks after it was written at the latest. Each contact of the
-/// repair still counts one check or one skip.
+/// what the peer writes while that goes on is here with the next round of the repair. Each contact of the repair still
+/// counts one check or one skip.
+///
+/// The loop itself writes and looks, in its report of each tick, so between two rounds and never beside one: how late
+/// this test's own task reads the reports is no part of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_count_repair_in_the_loop_brings_what_is_lost_and_what_is_new_meanwhile() {
     use kimmy_cluster::{ReplicationConfig, RoundReport, SeedSource, replicate};
@@ -4469,56 +4472,66 @@ async fn a_count_repair_in_the_loop_brings_what_is_lost_and_what_is_new_meanwhil
     }
     a.engine.insert(&orders, doc! { "_id": LOST }).unwrap();
     b.engine.absorb_witnessed(&a.engine.witnessed_vector().unwrap()).unwrap();
-    let holds = |id: i64| {
-        let here = b.engine.get_collection("shop", "orders").unwrap();
-        b.engine.get(&here, &kimmy_core::DocId::Int64(id)).unwrap().is_some()
+    let holds = |engine: &Engine, id: i64| {
+        let here = engine.get_collection("shop", "orders").unwrap();
+        engine.get(&here, &kimmy_core::DocId::Int64(id)).unwrap().is_some()
     };
-    assert!(!holds(LOST), "premise");
+    assert!(!holds(&b.engine, LOST), "premise");
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RoundReport>();
+    // For each tick: whether what was written after an earlier one is here, once a round of the repair has come back since,
+    // and whether what was lost is.
+    let (tx, mut rx) =
+        tokio::sync::mpsc::unbounded_channel::<(Option<(i64, bool)>, bool, RoundReport)>();
+    let (peer, member) = (Arc::clone(&a.engine), Arc::clone(&b.engine));
+    // Whether the repair is planned, the document that is waited for, and the last one written.
+    let state = std::sync::Mutex::new((false, None::<i64>, 2_000_000i64));
     let mut config =
         ReplicationConfig::new(vec![SeedSource::Static(vec![a.addr])], SECRET.into(), b.addr);
-    config.sync_interval = Duration::from_millis(50);
-    config.discovery_interval = Duration::from_millis(50);
+    config.sync_interval = Duration::from_millis(20);
+    config.discovery_interval = Duration::from_millis(20);
     config.record_rounds_for_tests = true;
     config.divergence_repair = false;
-    config.on_round = Some(Arc::new(move |report| {
-        let _ = tx.send(report);
+    config.on_round = Some(Arc::new(move |report: RoundReport| {
+        let mut state = state.lock().unwrap();
+        let (planned, waited_for, last) = &mut *state;
+        *planned |= !report.repairs_planned.is_empty();
+        let came = (report.repair_rounds > 0).then(|| waited_for.take()).flatten();
+        let came = came.map(|id| (id, holds(&member, id)));
+        if *planned && waited_for.is_none() {
+            *last += 1;
+            peer.insert(&orders, doc! { "_id": *last }).unwrap();
+            *waited_for = Some(*last);
+        }
+        let _ = tx.send((came, holds(&member, LOST), report));
     }));
     let looping = tokio::spawn(replicate(Arc::clone(&b.engine), config));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let (mut planned, mut tick, mut repairing, mut checked) = (false, 0usize, 0usize, 0usize);
-    let mut written: Vec<(usize, i64)> = Vec::new();
+    let (mut repairing, mut checked, mut came_before) = (0usize, 0usize, 0usize);
     loop {
-        let report = tokio::time::timeout_at(deadline, rx.recv())
+        let (came, lost_is_here, report) = tokio::time::timeout_at(deadline, rx.recv())
             .await
-            .unwrap_or_else(|_| panic!("not repaired: planned={planned} rounds={repairing}"))
+            .unwrap_or_else(|_| panic!("not repaired: rounds={repairing}"))
             .expect("the loop must keep reporting");
-        tick += 1;
-        planned |= !report.repairs_planned.is_empty();
         if report.repair_rounds > 0 {
             repairing += 1;
             checked += report.divergence_checks;
             assert_eq!(report.divergence_checks + report.divergence_skips, 1, "{report:?}");
         }
-        for (at, id) in &written {
-            assert!(
-                at + 2 > tick || holds(*id),
-                "written after tick {at}, and not here after tick {tick}"
-            );
+        if let Some((id, here)) = came {
+            assert!(here, "{id} was written before a round of the repair and is not here after it");
+            came_before += usize::from(!lost_is_here);
         }
-        if planned && report.repair_rounds == 0 && report.divergent_collections == 0 && holds(LOST)
+        if repairing > 0
+            && report.repair_rounds == 0
+            && report.divergent_collections == 0
+            && lost_is_here
         {
             break;
-        }
-        if planned {
-            let id = 2_000_000 + tick as i64;
-            a.engine.insert(&orders, doc! { "_id": id }).unwrap();
-            written.push((tick, id));
         }
     }
     looping.abort();
     assert!(repairing >= 3, "premise: the repair took more than a tick or two: {repairing}");
+    assert!(came_before > 0, "what was written during the replay is here before the replay's end");
     assert!(checked >= repairing / 2, "checked beside the repair: {checked} of {repairing}");
 }
 
@@ -8610,7 +8623,11 @@ async fn wedged_fake_slow(b: &Node, delay: Duration) -> (std::net::SocketAddr, A
 /// loaded host whose contacts get quicker, the ends come close together with
 /// no spin. What is left is how long a contact takes to get to its question,
 /// which shortens a gap or two. A spin has every gap short, so most of the
-/// gaps decide.
+/// gaps decide: up to three short ones of the seven are a loaded host. A spin
+/// shows more. Its contacts begin as soon as the one before is answered, 280 ms
+/// after that began, so for a gap of it to pass as an interval the host has to
+/// lose 140 ms in that contact, and for the test to pass in four of the seven:
+/// with 200 ms lost in the first contact and 90 in the second, six were short.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wedged_contact_ending_budget_is_never_reset_or_carried_forward() {
     let b = node().await;

@@ -31,9 +31,36 @@ impl Pair {
     }
 
     async fn round(&mut self, probe: Option<DivergenceProbe>) -> SyncOutcome {
+        self.try_round(probe).await.unwrap()
+    }
+
+    async fn try_round(
+        &mut self,
+        probe: Option<DivergenceProbe>,
+    ) -> Result<SyncOutcome, ProtocolError> {
         self.stalls.tick_opened();
         let b = self.b.as_ref().unwrap();
-        sync_once_with(b, self.addr, SECRET, probe, &mut self.stalls).await.unwrap()
+        sync_once_with(b, self.addr, SECRET, probe, &mut self.stalls).await
+    }
+
+    /// What the peer writes to a collection this member counts as had and has no record of: every pull stops there.
+    fn write_to_a_collection_that_is_not_here(&self) {
+        let other = self.a.create_collection("shop", "other").unwrap();
+        self.b().absorb_witnessed(&self.a.witnessed_vector().unwrap()).unwrap();
+        self.a.insert(&other, bson::doc! { "_id": 1 }).unwrap();
+        assert!(self.b().get_collection("shop", "other").is_err(), "premise");
+    }
+
+    fn repairs(&mut self) -> &mut Repairs {
+        self.stalls.repairs.get_mut(&self.a.node_id()).unwrap()
+    }
+
+    /// Where the replay under way asks from next.
+    fn replays_from(&mut self) -> Hlc {
+        match self.repairs().active {
+            Some((_, Repair::Replay { from })) => from,
+            other => panic!("premise: a replay is under way: {other:?}"),
+        }
     }
 
     /// Pull until this member has processed all `a` had.
@@ -379,4 +406,381 @@ async fn a_contact_that_ends_in_the_middle_of_a_replay_reports_the_check_of_its_
     assert_eq!((report.repair_rounds, budget), (2, 1), "premise: {report:?}");
     let checks = (report.divergence_checks, report.divergence_skips);
     assert_eq!(checks, (1, 0), "checks and skips: {report:?}");
+}
+
+/// A pull that stops at a collection this member has no record of stops there until that is fetched, and with it all the
+/// peer wrote after it. A replay of nine rounds does not keep the fetch waiting, and is no longer for it than the rounds
+/// of the fetch.
+#[tokio::test]
+async fn the_fetch_of_a_collection_that_a_pull_stopped_at_does_not_wait_for_the_replay() {
+    let mut pair = a_member_that_lost_a_document(9 * MAX_BATCH as i64).await;
+    pair.plan_replay();
+    pair.write_to_a_collection_that_is_not_here();
+    pair.write(2_000_000..2_000_001);
+    // It stops, it fetches, it gets past.
+    for _ in 0..3 {
+        assert!(!pair.holds(2_000_000), "premise: the pull stops before it");
+        pair.round(None).await;
+    }
+    assert!(pair.holds(2_000_000), "the new document waits for the replay");
+    assert!(pair.b().get_collection("shop", "other").is_ok());
+    assert!(pair.repairing() && !pair.holds(LOST), "premise: the replay is not over");
+    let mut rounds = 3;
+    while pair.repairing() {
+        rounds += 1;
+        assert!(rounds <= 11, "the replay did not go on from where it was");
+        pair.round(None).await;
+    }
+    assert!(pair.holds(LOST), "and it brought what was lost");
+}
+
+/// The replay that is set aside goes on from where it was, to the end it had, with the failed rounds it had. Its fetch is
+/// handed out though the peer is catching up, as with no replay before it.
+#[test]
+fn a_replay_set_aside_for_a_fetch_keeps_its_place_its_end_and_its_failures() {
+    for peer_catching_up in [false, true] {
+        let peer = NodeId::from_bytes([1; 16]);
+        let (lost, unknown) = (CollectionId(1), CollectionId(2));
+        let at = |wall_ms| Hlc::new(wall_ms, 0);
+        let mut stalls = PeerStalls::new();
+        assert!(stalls.plan_repair(peer, lost, Repair::Replay { from: at(1) }));
+        assert!(stalls.repair_due(peer, false).is_some());
+        assert_eq!(stalls.replay_until(peer, at(9)), at(9));
+        stalls.repair_continues(peer, Repair::Replay { from: at(5) });
+        let replay = Some((lost, Repair::Replay { from: at(5) }));
+        assert_eq!(stalls.repair_due(peer, false), replay);
+        // That round failed, and a pull has stopped.
+        assert!(stalls.plan_unknown_collection_fetch(peer, unknown));
+        assert_eq!(
+            stalls.repair_due(peer, peer_catching_up),
+            Some((unknown, Repair::Snapshot)),
+            "the fetch goes first, catching up: {peer_catching_up}"
+        );
+        assert!(!stalls.goes_beside_the_pull(peer), "in place of a pull that would stop again");
+        stalls.repair_finished(peer);
+        assert_eq!(stalls.repair_due(peer, true), None, "the replay waits for the peer");
+        assert_eq!(stalls.repair_due(peer, false), replay, "from where it was");
+        assert_eq!(stalls.repairs[&peer].stalled, 1, "with the round that failed");
+        assert_eq!(stalls.replay_until(peer, at(100)), at(9), "to the end it had");
+        // A new repair of the collection has nothing of it.
+        assert!(stalls.plan_unknown_collection_fetch(peer, unknown));
+        assert_eq!(stalls.repair_due(peer, false), Some((unknown, Repair::Snapshot)));
+        assert_eq!(stalls.repairs_cancelled(lost), 1);
+        assert!(stalls.plan_repair(peer, lost, Repair::Replay { from: at(1) }));
+        stalls.repair_finished(peer);
+        assert!(stalls.repair_due(peer, false).is_some());
+        assert_eq!(stalls.repairs[&peer].stalled, 0);
+        assert_eq!(stalls.replay_until(peer, at(100)), at(100));
+    }
+}
+
+/// A fetch that fails every time is planned again by every pull. The replay ends all the same: each of those pulls has a
+/// window of it in its round.
+#[tokio::test]
+async fn a_replay_ends_though_the_fetch_that_goes_before_it_never_comes() {
+    let mut pair = a_member_that_lost_a_document(3 * MAX_BATCH as i64).await;
+    pair.plan_replay();
+    pair.write_to_a_collection_that_is_not_here();
+    let _no_page = crate::loop_seam::PagesThenFaults::of(pair.a.node_id(), 0);
+    let (mut rounds, mut failed) = (0, 0);
+    while !pair.holds(LOST) {
+        rounds += 1;
+        assert!(rounds <= 5 * (1 + REPAIR_ATTEMPTS), "the replay does not end");
+        assert!(pair.b().get_collection("shop", "other").is_err(), "premise: it does not come");
+        failed += usize::from(pair.try_round(None).await.is_err());
+    }
+    assert!(failed > 0, "premise: the fetch goes first and fails");
+}
+
+/// Where the link is so slow that the round has no time left for a window behind the pull, the two take turns: neither
+/// fails for the other, and neither keeps it from its end.
+#[tokio::test]
+async fn a_window_that_does_not_fit_behind_the_pull_has_the_next_round_to_itself() {
+    let mut pair = a_member_that_lost_a_document(5 * MAX_BATCH as i64).await;
+    pair.plan_replay();
+    pair.round(None).await;
+    let at = pair.replays_from();
+    // Longer than a round.
+    pair.repairs().window_took = Duration::from_secs(3_600);
+    pair.write(2_000_000..2_000_001);
+    pair.round(None).await;
+    assert!(pair.holds(2_000_000), "the pull has its round");
+    assert_eq!(pair.replays_from(), at, "and no window is asked for behind it");
+    pair.write(2_000_001..2_000_002);
+    pair.round(None).await;
+    assert!(pair.replays_from() > at, "then the window has one");
+    assert!(!pair.holds(2_000_001), "without a pull before it");
+    let at = pair.replays_from();
+    pair.round(None).await;
+    assert!(pair.holds(2_000_001) && pair.replays_from() > at, "it was quick: both in one round");
+}
+
+/// A window that fails behind the pull, as one that runs out of the round's time does, has the next round to itself. If it
+/// fails there too, the pull has the round after: what is new waits for one round and not for the repair to be given up.
+#[tokio::test]
+async fn a_window_that_fails_takes_one_round_from_the_pull_and_no_more() {
+    let mut pair = a_member_that_lost_a_document(2 * MAX_BATCH as i64).await;
+    assert!(pair.stalls.plan_repair(pair.a.node_id(), pair.collection, Repair::Snapshot));
+    let _no_page = crate::loop_seam::PagesThenFaults::of(pair.a.node_id(), 0);
+    for (round, comes) in [(0, true), (1, false), (2, true)] {
+        let new = 2_000_000 + round;
+        pair.write(new..new + 1);
+        assert!(pair.try_round(None).await.is_err(), "premise: the page is not served");
+        assert_eq!(pair.holds(new), comes, "round {round}");
+    }
+    assert!(pair.holds(2_000_001));
+}
+
+/// What the pull in front of a repair's window can be answered. (One that stops behind a parked event is not among them:
+/// only a batch without a window stops so.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    NothingNew,
+    All,
+    APart,
+    /// Beyond the peer's horizon, with another member to ask first (ADR-224).
+    SetAside,
+    /// Beyond the peer's horizon, with nobody else to ask.
+    WholeState,
+    UnknownCollection,
+    /// A creation that waits for the drop purger.
+    PurgeOwed,
+    ClockNotDue,
+    RefusedChange,
+    Failure,
+    /// An apply so long that the connection is not used again.
+    QuietTooLong,
+}
+
+impl Answer {
+    const EACH: [Self; 11] = [
+        Self::NothingNew,
+        Self::All,
+        Self::APart,
+        Self::SetAside,
+        Self::WholeState,
+        Self::UnknownCollection,
+        Self::PurgeOwed,
+        Self::ClockNotDue,
+        Self::RefusedChange,
+        Self::Failure,
+        Self::QuietTooLong,
+    ];
+
+    /// What makes the answer come, once.
+    async fn arrange(self, pair: &mut Pair) {
+        match self {
+            Self::UnknownCollection => pair.write_to_a_collection_that_is_not_here(),
+            Self::PurgeOwed => {
+                let other = pair.a.create_collection("shop", "other").unwrap();
+                pair.a.insert(&other, bson::doc! { "_id": 1 }).unwrap();
+                pair.level().await;
+                assert!(pair.a.drop_collection("shop", "other").unwrap());
+                pair.level().await;
+                pair.a.finish_purges_now().unwrap();
+                pair.a.create_collection("shop", "other").unwrap();
+            }
+            Self::ClockNotDue => {
+                pair.a.create_collection("shop", "other").unwrap();
+                pair.level().await;
+                let ahead = Hlc::new(kimmy_storage::physical_now_ms() + 3_600_000, 0);
+                pair.a.advance_clock_past(&kimmy_core::Stamp::new(
+                    ahead,
+                    pair.a.node_id(),
+                    pair.a.epoch(),
+                ));
+            }
+            Self::RefusedChange => {
+                // This member holds an index of the name with nothing to compare its peer's by.
+                let index = |of: &Engine, unique| {
+                    of.create_collection("shop", "other").unwrap();
+                    let email = vec![kimmy_core::IndexField::ascending("email")];
+                    of.create_index("shop", "other", email, unique, Some("by_email".into()))
+                        .unwrap();
+                };
+                let dir = tempfile::tempdir().unwrap();
+                let third = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+                index(&third, false);
+                let mut page = third.snapshot_page(None, None).unwrap();
+                for of in &mut page.collections {
+                    of.indexes.iter_mut().for_each(|index| index.created = None);
+                }
+                page.versions = VersionVector::default();
+                let mut progress = kimmy_storage::SnapshotProgress::whole_database();
+                let b = pair.b();
+                b.apply_snapshot_page(pair.a.node_id(), &mut progress, &page).unwrap();
+                index(&pair.a, true);
+            }
+            Self::Failure => test_hooks::AFTER_A_PULL.set(test_hooks::AfterAPull::Fails),
+            Self::QuietTooLong => {
+                test_hooks::AFTER_A_PULL.set(test_hooks::AfterAPull::IsQuietTooLong);
+            }
+            Self::NothingNew | Self::All | Self::APart | Self::SetAside | Self::WholeState => {}
+        }
+    }
+
+    /// The new documents of a round. It is answered so in every round, for as long as such an answer can last.
+    fn before_a_round(self, pair: &mut Pair, round: i64) -> std::ops::Range<i64> {
+        let first = 2_000_000 + round * 10_000;
+        let new = match self {
+            Self::NothingNew | Self::PurgeOwed | Self::ClockNotDue => first..first,
+            Self::APart => first..first + MAX_BATCH as i64 + 100,
+            // The newest entry of a log is not collected.
+            Self::SetAside | Self::WholeState => first..first + 2,
+            _ => first..first + 1,
+        };
+        pair.write(new.clone());
+        if matches!(self, Self::SetAside | Self::WholeState) {
+            let later = kimmy_storage::physical_now_ms() + 1_000_000_000;
+            let nothing = kimmy_storage::RetentionPolicy::new(0, u64::MAX);
+            pair.a.collect_garbage_at(later, nothing).unwrap();
+        }
+        if self == Self::ClockNotDue {
+            // Not in the collection of the repair, whose snapshot would wait for it too.
+            let other = pair.a.get_collection("shop", "other").unwrap();
+            pair.a.insert(&other, bson::doc! { "_id": first }).unwrap();
+        }
+        if self == Self::PurgeOwed && round == 3 {
+            // A replay waits there too, at what the peer's log has left of the life that was dropped. It is past what it is
+            // for by then, and ends once the purger is through.
+            assert!(pair.holds(LOST), "while the purge is owed");
+            pair.b().finish_purges_now().unwrap();
+        }
+        // Each time a refusal like the first: the one before was too long ago.
+        pair.stalls.begin_tick(3 * round as u64);
+        pair.stalls.allow_horizon_deferral(self == Self::SetAside);
+        new
+    }
+
+    fn is(self, outcome: &Result<SyncOutcome, ProtocolError>, pair: &Pair, new: i64) -> bool {
+        let outcome = match (self, outcome) {
+            (Self::Failure, outcome) => return outcome.is_err(),
+            (_, outcome) => outcome.as_ref().unwrap(),
+        };
+        match self {
+            Self::NothingNew => outcome.exhausted,
+            Self::All => pair.holds(new),
+            Self::WholeState => pair.holds(new) && !pair.b().state_held().unwrap().is_empty(),
+            Self::APart => pair.holds(new) && outcome.truncated,
+            Self::SetAside => outcome.pull_set_aside && !outcome.horizon_deferred,
+            Self::UnknownCollection => outcome.unknown.is_some(),
+            Self::PurgeOwed => outcome.purge_pending > 0,
+            Self::ClockNotDue => outcome.clock_refused > 0,
+            Self::RefusedChange => outcome.ddl_refused > 0,
+            // The window waits for the next round.
+            Self::QuietTooLong => pair.holds(new) && !outcome.repairing,
+            Self::Failure => unreachable!(),
+        }
+    }
+}
+
+/// Whatever the pull in front of it is answered, and however often, a repair of either kind goes on to its end: that pull is
+/// not the repair's, and what becomes of it is not either.
+#[tokio::test]
+async fn a_repair_comes_to_its_end_whatever_the_pull_before_it_is_answered() {
+    let mut wrong = Vec::new();
+    for (answer, snapshot) in Answer::EACH.into_iter().flat_map(|a| [(a, false), (a, true)]) {
+        let mut pair = a_member_that_lost_a_document(MAX_BATCH as i64 + 100).await;
+        answer.arrange(&mut pair).await;
+        if snapshot {
+            let peer = pair.a.node_id();
+            assert!(pair.stalls.plan_repair(peer, pair.collection, Repair::Snapshot));
+        } else {
+            pair.plan_replay();
+        }
+        let (mut rounds, mut came) = (Vec::new(), false);
+        while pair.repairing() && rounds.len() < 5 {
+            let new = answer.before_a_round(&mut pair, rounds.len() as i64 + 1);
+            let active = pair.repairs().active;
+            let outcome = pair.try_round(None).await;
+            came |= answer.is(&outcome, &pair, new.start);
+            rounds.push((active, outcome));
+        }
+        test_hooks::AFTER_A_PULL.set(test_hooks::AfterAPull::GoesOn);
+        let whole = !pair.b().state_held().unwrap().is_empty();
+        for (what, holds) in [
+            ("premise: the pull is answered so", came),
+            ("the repair ends", !pair.repairing()),
+            ("and is not given up: what was lost is here", pair.holds(LOST)),
+            ("nothing is counted as had that is not here", pair.claimed_and_not_held().is_empty()),
+            ("the whole state is not asked for", answer != Answer::SetAside || !whole),
+        ] {
+            if !holds {
+                wrong.push(format!(
+                    "{answer:?}, a snapshot: {snapshot}: not so: {what}: {rounds:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// In the loop, a pull that is set aside beside a repair is owed its second ask as any (ADR-224): after the tick's other
+/// contacts, and where the tick has no time left, first in the next. The repair does not put it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pull_set_aside_beside_a_repair_is_asked_again_as_any() {
+    for in_time in [true, false] {
+        let mut pair = a_member_that_lost_a_document(100).await;
+        let b = Arc::new(pair.b.take().unwrap());
+        let watch = crate::loop_seam::Watch::of(b.node_id(), None);
+        if in_time {
+            watch.set_aside_again();
+        }
+        // Somebody else to ask, who has nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let other = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = listener.local_addr().unwrap();
+        tokio::spawn(serve(other, listener, SECRET.into()));
+
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(crate::RoundReport, bool, bool)>();
+        let mut config = crate::ReplicationConfig::new(
+            vec![crate::SeedSource::Static(vec![pair.addr, there])],
+            SECRET.into(),
+            "127.0.0.1:1".parse().unwrap(),
+        );
+        // No contact is over in a millisecond.
+        config.sync_interval = Duration::from_millis(if in_time { 50 } else { 1 });
+        config.discovery_interval = Duration::from_millis(50);
+        config.fanout = 1;
+        config.divergence_repair = false;
+        config.record_rounds_for_tests = true;
+        let (peer, member) = (Arc::clone(&pair.a), Arc::clone(&b));
+        let aged = std::sync::atomic::AtomicBool::new(false);
+        // Between two ticks: once the replay is planned, the peer writes, and has nothing left in its log.
+        config.on_round = Some(Arc::new(move |report: crate::RoundReport| {
+            if !report.repairs_planned.is_empty()
+                && !aged.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                write(&peer, 2_000_000..2_000_002);
+                let later = kimmy_storage::physical_now_ms() + 1_000_000_000;
+                let nothing = kimmy_storage::RetentionPolicy::new(0, u64::MAX);
+                peer.collect_garbage_at(later, nothing).unwrap();
+            }
+            // The peer's whole state, and not that of the collection alone, leaves this.
+            let whole = !member.state_held().unwrap().is_empty();
+            let _ = tx.send((report, holds(&member, LOST), whole));
+        }));
+        let looping = tokio::spawn(crate::replicate(Arc::clone(&b), config));
+        let ticks = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let tick = rx.recv().await.expect("the loop goes on");
+                if tick.0.repair_rounds > 0 {
+                    break (tick, rx.recv().await.expect("the loop goes on"));
+                }
+            }
+        });
+        let ((report, lost, whole), next) = ticks.await.expect("no repair");
+        looping.abort();
+        let aside = watch.seen().iter().any(|seen| {
+            matches!(seen, crate::loop_seam::Seen::Round(round)
+                if round.peer == pair.addr && round.ended == crate::loop_seam::Ended::SetAside)
+        });
+        assert!(aside, "premise, in time: {in_time}: {report:?}");
+        assert!(lost, "in time: {in_time}: the repair's window came all the same: {report:?}");
+        assert_eq!((whole, next.2), (in_time, true), "the second ask, in time: {in_time}");
+        let contacts = report.divergence_checks + report.divergence_skips;
+        assert_eq!(contacts, 2, "in time: {in_time}: a check or a skip for each: {report:?}");
+    }
 }

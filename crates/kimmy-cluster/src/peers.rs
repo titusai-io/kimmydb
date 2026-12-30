@@ -1709,8 +1709,15 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                                 contact
                             }
                             Some(contact) => {
-                                carry_deferred.insert(contact.peer);
-                                carry_deferred.extend(set_aside.drain(..).map(|c| c.peer));
+                                for contact in std::iter::once(contact).chain(set_aside.drain(..)) {
+                                    carry_deferred.insert(contact.peer);
+                                    // One that did a window of a repair is a contact of
+                                    // this tick, without a check.
+                                    if contact.pulls > 0 {
+                                        report.divergence_skips += 1;
+                                        contact.finish();
+                                    }
+                                }
                                 // On to the held pull's contact, which nothing else of
                                 // this tick stands in for.
                                 continue;
@@ -1879,7 +1886,9 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                             began: started,
                             at: Instant::now(),
                             ended: match &pulled {
-                                Ok(o) if o.horizon_deferred => crate::loop_seam::Ended::SetAside,
+                                Ok(o) if o.horizon_deferred || o.pull_set_aside => {
+                                    crate::loop_seam::Ended::SetAside
+                                }
                                 Ok(o) => {
                                     crate::loop_seam::Ended::Answered {
                                         truncated: o.truncated,
@@ -1895,12 +1904,18 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
                     // arms below (ADR-202).
                     stalls.round_ended(peer, config.members.as_ref(), &pulled);
                     match pulled {
-                        Ok(outcome) if outcome.horizon_deferred => {
+                        Ok(outcome) if outcome.horizon_deferred || outcome.pull_set_aside => {
                             // The peer answered, so it is up. Nothing else of a pull's
                             // accounting applies: no pull, no check, no lag, no
                             // position. Asked again after the tick's other contacts,
-                            // and they are added if there are none left.
+                            // and they are added if there are none left. But where a
+                            // count repair is under way its window came all the same
+                            // (ADR-324), and is counted as any.
                             health.succeeded(peer);
+                            if outcome.pull_set_aside {
+                                contact.pulled(&outcome, took);
+                                report.repair_rounds += usize::from(outcome.count_repair);
+                            }
                             if draining.is_empty() {
                                 for extra in health.extras(&peers, &tried, Instant::now(), 2) {
                                     tried.insert(extra);

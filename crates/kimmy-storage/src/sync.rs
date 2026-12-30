@@ -326,6 +326,10 @@ pub struct SyncOutcome {
     /// round did not pull, did not check for divergence and did not reach the
     /// peer for the catching-up marker. Set only by `kimmy-cluster`'s `sync_once`.
     pub horizon_deferred: bool,
+    /// The same, of a round with a count repair under way (ADR-324): the pull was set aside, and the window of the
+    /// repair behind it was not. What the outcome says is that window's, and the peer is still to be asked again after
+    /// the tick's other contacts. Never beside [`Self::horizon_deferred`]. Set only by `kimmy-cluster`'s `sync_once`.
+    pub pull_set_aside: bool,
     /// How long applying this batch waited for the single writer, over
     /// every time it took it (ADR-175): each run's transaction, and each schema
     /// change it recorded.

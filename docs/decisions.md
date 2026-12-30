@@ -10968,6 +10968,10 @@ line with the defect, so the assertion above has a witness that can see it).
 
 ## ADR-145 — The count half compares against a peer that is behind but standing still, and the divergence gauge says how old its reading is
 
+> **Amended by [ADR-324](#adr-324--a-repair-of-a-count-does-not-hold-up-what-is-new).**
+> A peer counts as standing still after `FROZEN_CONTACTS` contacts **and** a
+> minute (`FROZEN_AFTER`), not after the contacts alone.
+
 > **Amended by [ADR-195](#adr-195--a-draining-advancing-contact-resumes-by-reset-not-a-full-interval).**
 > `FROZEN_CONTACTS` counts sightings, and is wall-clock by its own reasoning;
 > a not-moved sighting recorded again inside `sync_interval` of the last one
@@ -11820,6 +11824,11 @@ busy; and a schema change in flight at the signal is confirmed in the drain.
 > (decision 3).** A batch with no window also stops at an entry that
 > stands behind an event this member holds parked: the paragraph after the
 > rule for a collection this node has no record of.
+
+> **Amended by [ADR-324](#adr-324--a-repair-of-a-count-does-not-hold-up-what-is-new).**
+> A round with a count repair under way pulls what is new first and then does
+> one window of the repair, and a replay ends where this member stood when it
+> began, not at the tail of the peer.
 
 > **Amended by [ADR-195](#adr-195--a-draining-advancing-contact-resumes-by-reset-not-a-full-interval).**
 > `REPAIR_COOLDOWN_ROUNDS` counts contacts, and is wall-clock by its own
@@ -27260,6 +27269,11 @@ their test.
 
 ## ADR-224 — A member does not serve a window across history it holds only as a snapshot's state
 
+> **Amended by [ADR-324](#adr-324--a-repair-of-a-count-does-not-hold-up-what-is-new).**
+> A round with a count repair under way pulls what is new before the window of
+> the repair. That pull is set aside as any, and the window comes in the same
+> round: a repair is still not set aside.
+
 **Decision.** A member that completes a whole-database snapshot records, per origin,
 the highest stamp the grant raised its servable vector over and holds **no entries
 for** (`state_held:<node id>` rows in `META`, written in the transaction that applies
@@ -35089,9 +35103,10 @@ And the replay was for nothing. A member whose position does not move is taken f
 
 **Decision.**
 
-1. **A round with a count repair under way pulls what is new first**, exactly as it would with no repair, and then does one window of the repair: a window of the replay, or for one interval the pages of the snapshot of that collection. So the length of a repair costs work and no delay. A round does no more than one window of either, so neither keeps the other from its end.
+1. **A round with a count repair under way pulls what is new first**, exactly as it would with no repair, and then does one window of the repair: a window of the replay, or for one interval the pages of the snapshot of that collection. So the length of a repair costs work and no delay. A round does no more than one window of either, so neither keeps the other from its end. Where the pull stops at a collection that this member has no record of, it stops there again until that is here, and with it all that the peer wrote after it. So the fetch of that collection goes before a replay, in a round of its own, and the replay goes on after it from where it was, to the end it had.
+   Whatever that pull is answered, the repair has its window. A pull that is set aside because the peer cannot serve it ([ADR-224](#adr-224--a-member-does-not-serve-a-window-across-history-it-holds-only-as-a-snapshots-state)) does not set the repair aside: what waits there is the snapshot of the whole database, so that another member may serve this one first, and the repair asks this peer, for one collection. The peer is asked again after the other contacts of the tick, as any, and if it sends its whole state then, the repair ends with that. Behind a pull that stopped at an entry this member cannot take yet, the window comes in the same round. Behind one that failed, or whose apply took so long that the connection is not used again, it has the next round to itself: a pull that fails every time would otherwise take the repair with it.
 2. **A replay ends where it has passed what this member had witnessed when it began.** It used to end at the tail of the peer, which a peer that writes faster than a window for each round moves away for ever.
-3. **A member counts as stopped after three contacts and a minute** (`FROZEN_AFTER`).
+3. **A member counts as stopped after three contacts and a minute** (`FROZEN_AFTER`). That makes the mistake rare and does not end it: the limit of a round does not count the member's own applies, so one that applies a batch or builds an index for more than a minute still counts as stopped. The repair is for nothing then, but by the first decision it does not hold up what is new, and by the next it ends early.
 4. **The members compare the collection again while the replay runs**, in the first round of a tick, after the pull has reached the tail, and every second tick names that collection for it. If the cut digest ([ADR-230](#adr-230--the-cut-digest-a-kept-xor-per-collection-compared-at-the-cut-two-members-have-both-processed-finds-the-lost-update-the-count-cannot-see)) says that both hold the same documents, the replay ends there. The count alone does not end it: two counts can be equal by chance while one document is missing and another too many. Nor does it end early while this member holds an event of its own parked, which a replay is also there to release.
 
 **Why the position cannot run ahead of what is missing.** A member's *witnessed* position is what it has processed, and what lies below it no pull asks for again. The document that a repair is there to bring is missing *below* that position; this is why only a repair brings it.
@@ -35105,7 +35120,11 @@ What this member can *serve* is another vector, the highest stamp it holds of ea
 
 **Bounds.** New writes of the peer are there after the round that is under way and the next one: a window of the replay is 1,024 entries or 16 MiB, and the pages of a snapshot end after one interval. The replay takes up to twice the rounds under a load that fills each pull. A member that has really stopped is found a minute after it stopped and not after 15 s, at the default interval.
 
-**Not changed.** The snapshot of a collection that a pull stopped at, because this member has no record of it, still goes before the pull: the pull stops there again until it is here. So does a snapshot of the whole database. And the first ask for a collection that the peer lists and this member does not is a round of its own, since its answer may be one line that is read against the position this member asked with; the pages after it go beside the pull.
+The pull and the window behind it share the 30 s that a round gives its peer. On a link so slow that both do not fit, they take turns: a window that would take longer than what the pull has left of that time, by what the last one took, is not asked for, and has the next round to itself. So has one that failed behind a pull, for the next round and no more.
+
+A fetch that goes before the replay does not keep it from its end either. It is planned by a pull that stopped, and the round of that pull has a window of the replay. A fetch that fails every time is given up after three rounds, so the replay has one round in four at the worst.
+
+**Not changed.** A snapshot of the whole database still goes in place of the pull, and so does the fetch of a collection that a pull stopped at. Where the repair under way is itself the snapshot of a collection, that fetch waits for its end, and what the peer writes meanwhile with it: a member keeps one place for the snapshots of a peer, and the first would begin again from its first page. And the first ask for a collection that the peer lists and this member does not is a round of its own, since its answer may be one line that is read against the position this member asked with; the pages after it go beside the pull.
 
 **Measured.** Two members with 100,000 documents and an interval of one second. One stands still while it builds an index, and is given a new document every quarter of a second. How long until the other has it, in two shapes of the stall, one run each:
 
@@ -35122,7 +35141,7 @@ Three members, one of them on the release before, which write and delete at full
 
 **Rejected.** *A flag in what the members tell each other, "I am applying":* it would need the protocol, and a member that is stuck in one apply says so too. *To compare counts only at a cut:* that is what the digest does. *To keep the replay's place in the store:* a restart would go on in the middle, and there is nothing that says the finding still stands.
 
-**Tests.** `what_the_peer_writes_during_a_replay_arrives_with_the_next_round`, `a_replay_ends_though_the_peer_writes_more_than_a_window_a_round`, `a_replay_claims_none_of_the_older_writes_its_peer_takes_in_meanwhile` (with a restart in the middle), `what_the_peer_writes_during_a_scoped_snapshot_arrives_with_the_next_round`, `what_the_peer_writes_during_the_snapshot_of_an_unheld_collection_arrives_with_the_next_round`, `a_replay_that_is_not_needed_ends_with_the_first_check_that_finds_the_two_the_same`, `a_repair_ends_where_the_pull_before_it_took_the_peers_whole_state`, `every_second_tick_of_a_replay_compares_its_collection`, `a_peer_is_frozen_after_three_contacts_and_a_minute`, and in the loop of a member `a_count_repair_in_the_loop_brings_what_is_lost_and_what_is_new_meanwhile` and `a_contact_that_ends_in_the_middle_of_a_replay_reports_the_check_of_its_first_pull`.
+**Tests.** `what_the_peer_writes_during_a_replay_arrives_with_the_next_round`, `a_replay_ends_though_the_peer_writes_more_than_a_window_a_round`, `a_replay_claims_none_of_the_older_writes_its_peer_takes_in_meanwhile` (with a restart in the middle), `what_the_peer_writes_during_a_scoped_snapshot_arrives_with_the_next_round`, `what_the_peer_writes_during_the_snapshot_of_an_unheld_collection_arrives_with_the_next_round`, `a_replay_that_is_not_needed_ends_with_the_first_check_that_finds_the_two_the_same`, `a_repair_ends_where_the_pull_before_it_took_the_peers_whole_state`, `every_second_tick_of_a_replay_compares_its_collection`, `a_peer_is_frozen_after_three_contacts_and_a_minute`, `the_fetch_of_a_collection_that_a_pull_stopped_at_does_not_wait_for_the_replay`, `a_replay_set_aside_for_a_fetch_keeps_its_place_its_end_and_its_failures`, `a_replay_ends_though_the_fetch_that_goes_before_it_never_comes`, `a_window_that_does_not_fit_behind_the_pull_has_the_next_round_to_itself`, `a_window_that_fails_takes_one_round_from_the_pull_and_no_more`, `a_repair_comes_to_its_end_whatever_the_pull_before_it_is_answered` (eleven answers, for a replay and for a snapshot), and in the loop of a member `a_pull_set_aside_beside_a_repair_is_asked_again_as_any`, `a_count_repair_in_the_loop_brings_what_is_lost_and_what_is_new_meanwhile` and `a_contact_that_ends_in_the_middle_of_a_replay_reports_the_check_of_its_first_pull`.
 
 ---
 
