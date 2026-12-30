@@ -319,7 +319,7 @@ fn a_body_takes_no_more_than_the_figure_worked_out_from_its_bytes() {
             }
             let bytes = body.len();
             let mut tally = Tally::default();
-            tally.count(body.as_bytes());
+            tally.add(body.as_bytes());
             let figure = tally.takes(match door {
                 "insert" | "bulk of many" | "bulk of one" => Door::Insert,
                 "vectors bulk" | "vectors of one" | "vectors id" => Door::Vectors,
