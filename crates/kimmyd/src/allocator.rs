@@ -47,8 +47,10 @@ pub(crate) fn give_back() {
 }
 
 /// Gives back what was freed more than a second ago. The allocator does so itself, but only when a thread frees more, so
-/// a member that has nothing to do after a large request would keep what that took. It costs a look at the clock
-/// where there is nothing to give back.
+/// a member that has nothing to do after a large request would keep what that took. Where there is nothing to give back it
+/// costs a look at the clock, 0.005 ms. That is with [`MI_OPTION_PAGE_RECLAIM_ON_FREE`] at `-1`: where the environment sets
+/// it to `0`, mimalloc goes through the pages of the calling thread as well, 2 ms with 3 GB of small blocks. To give back
+/// 1.5 GB takes some 30 ms, on the thread that calls.
 pub(crate) fn give_back_what_was_freed_before() {
     // SAFETY: as in `give_back`.
     unsafe { mi_collect(false) }

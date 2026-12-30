@@ -14,7 +14,7 @@ use bson::{Document, doc};
 use kimmy_query::budget::held_set_key;
 use serde_json::{Value, json};
 
-use super::tests::live_state;
+use super::tests::{at_once, live_state, update};
 use super::*;
 use crate::error::{ErrorCode, Retry};
 use crate::limits::AggregateMemory;
@@ -27,7 +27,7 @@ fn find_and_modify(
     coll: &str,
     spec: FindAndModifySpec,
 ) -> Result<Value, ApiError> {
-    let answer = super::find_and_modify(state, auth, db, coll, spec)?;
+    let answer = at_once(super::find_and_modify(state, auth, db, coll, spec))?;
     Ok(serde_json::from_str(&answer).unwrap())
 }
 
@@ -1054,6 +1054,49 @@ fn a_deadline_that_passes_after_the_first_commit_does_not_cut_a_later_gather() {
     assert_eq!(changed(&state), 30);
 }
 
+/// An update of the document `id` of `app.orders` at one of the doors, as a request runs it: it may
+/// wait.
+type Write =
+    fn(SharedState, i64, u64) -> futures::future::BoxFuture<'static, Result<Value, ApiError>>;
+const WRITES: [(&str, Write); 2] = [
+    ("update", |state, id, x| {
+        Box::pin(async move {
+            let (set, which) = (json!({ "$set": { "x": x } }), json!({ "_id": id }));
+            super::update(&state, &root(), "app", "orders", &set, write(which, false)).await
+        })
+    }),
+    ("find_and_modify", |state, id, x| {
+        Box::pin(async move {
+            let spec = FindAndModifySpec {
+                filter: Some(json!({ "_id": id })),
+                update: Some(json!({ "$set": { "x": x } })),
+                projection: Some(json!({ "x": 1 })),
+                ..Default::default()
+            };
+            let answer = super::find_and_modify(&state, &root(), "app", "orders", spec).await?;
+            Ok(serde_json::from_str(&answer).unwrap())
+        })
+    }),
+];
+/// What all bodies may take where a [`very_large`] document is updated.
+const ACCOUNT: usize = 4 << 20;
+
+/// What the update of such a document takes of it, however large the document is.
+const MOST: usize = ACCOUNT / 4 * 3;
+
+/// `app.orders` with a document 1, whose update takes [`MOST`] of the account, and a small one, 2.
+fn very_large(dir: &tempfile::TempDir) -> (SharedState, CollectionMeta) {
+    let state = live_state(dir);
+    state.set_request_memory(ACCOUNT);
+    state.engine.set_merge_state_memory(64 << 20);
+    state.engine.create_collection("app", "orders").unwrap();
+    let meta = state.engine.get_collection("app", "orders").unwrap();
+    for doc in [doc! { "_id": 1i64, "l": vec![doc! {}; 20_000] }, doc! { "_id": 2i64 }] {
+        state.engine.insert(&meta, doc).unwrap();
+    }
+    (state, meta)
+}
+
 /// The bodies of other requests and the update of a very large document draw from one account
 /// (ADR-334): the update waits for it before it has the writer, so that others write meanwhile, and
 /// holds it for as long as it writes. An ordinary update asks for nothing, and one whose own body
@@ -1061,26 +1104,9 @@ fn a_deadline_that_passes_after_the_first_commit_does_not_cut_a_later_gather() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_update_of_a_very_large_document_waits_for_the_bodies_and_not_with_the_writer() {
     use crate::request_memory::{Door, RequestMemory, give_back_after, keep_for_a_test};
-    type Write = fn(&SharedState, i64, u64) -> Result<Value, ApiError>;
-    let by_update: Write = |state, id, x| {
-        let set = json!({ "$set": { "x": x } });
-        update(state, &root(), "app", "orders", &set, write(json!({ "_id": id }), false))
-    };
-    let by_find: Write = |state, id, x| {
-        let spec = FindAndModifySpec {
-            filter: Some(json!({ "_id": id })),
-            update: Some(json!({ "$set": { "x": x } })),
-            projection: Some(json!({ "x": 1 })),
-            ..Default::default()
-        };
-        find_and_modify(state, &root(), "app", "orders", spec)
-    };
-    const ACCOUNT: usize = 4 << 20;
-    for (name, write) in [("update", by_update), ("find_and_modify", by_find)] {
+    for (name, write) in WRITES {
         let dir = tempfile::tempdir().unwrap();
-        let state = live_state(&dir);
-        state.set_request_memory(ACCOUNT);
-        state.engine.set_merge_state_memory(64 << 20);
+        let (state, meta) = very_large(&dir);
         let held = Arc::new(AtomicUsize::new(0));
         let (of, seen) = (Arc::downgrade(state.request_memory()), Arc::clone(&held));
         state.engine.set_room_of_large_writes(move |_| {
@@ -1088,22 +1114,13 @@ async fn the_update_of_a_very_large_document_waits_for_the_bodies_and_not_with_t
             seen.store(held, Ordering::SeqCst);
             Ok(Box::new(()))
         });
-        state.engine.create_collection("app", "orders").unwrap();
-        let meta = state.engine.get_collection("app", "orders").unwrap();
-        let list = vec![doc! {}; 20_000];
-        for doc in [doc! { "_id": 1i64, "l": list }, doc! { "_id": 2i64 }] {
-            state.engine.insert(&meta, doc).unwrap();
-        }
         let x_of = |id: i64| {
             let doc = state.engine.get(&meta, &DocId::Int64(id)).unwrap().unwrap();
             doc.get("x").and_then(|x| x.as_i64().or(x.as_i32().map(i64::from)))
         };
 
-        let bodies = state.request_memory().take(Door::Insert, 1 << 20, None).await.unwrap();
-        let large = tokio::spawn({
-            let state = state.clone();
-            async move { write(&state, 1, 1) }
-        });
+        let bodies = state.request_memory().take(Door::Insert, ACCOUNT / 2, None).await.unwrap();
+        let large = tokio::spawn(write(state.clone(), 1, 1));
         // It waits: what is set aside for it counts as held.
         let from = Instant::now();
         while state.request_memory().held() < ACCOUNT {
@@ -1111,19 +1128,19 @@ async fn the_update_of_a_very_large_document_waits_for_the_bodies_and_not_with_t
             assert!(!large.is_finished(), "{name}: it did not wait");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        write(&state, 2, 1).unwrap();
+        write(state.clone(), 2, 1).await.unwrap();
         assert_eq!((x_of(1), x_of(2)), (None, Some(1)), "{name}: a small one goes on meanwhile");
         assert!(!large.is_finished(), "{name}");
 
         // One that holds a share itself goes on without another.
         give_back_after(async {
             keep_for_a_test(bodies);
-            write(&state, 1, 2).unwrap();
+            write(state.clone(), 1, 2).await.unwrap();
         })
         .await;
         large.await.unwrap().unwrap();
         assert_eq!(x_of(1), Some(1), "{name}: the one that waited came last");
-        assert_eq!(held.load(Ordering::SeqCst), ACCOUNT, "{name}: held as it writes");
+        assert_eq!(held.load(Ordering::SeqCst), MOST, "{name}: held as it writes");
         assert_eq!(state.request_memory().held(), 0, "{name}: and given back");
     }
 }
@@ -1132,21 +1149,89 @@ async fn the_update_of_a_very_large_document_waits_for_the_bodies_and_not_with_t
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_update_of_a_very_large_document_is_refused_when_the_bodies_keep_their_memory() {
     let dir = tempfile::tempdir().unwrap();
-    let state = live_state(&dir);
-    state.set_request_memory(4 << 20);
-    state.engine.set_merge_state_memory(64 << 20);
-    state.engine.create_collection("app", "orders").unwrap();
-    let meta = state.engine.get_collection("app", "orders").unwrap();
-    state.engine.insert(&meta, doc! { "_id": 1i64, "l": vec![doc! {}; 20_000] }).unwrap();
+    let (state, _) = very_large(&dir);
     let door = crate::request_memory::Door::Insert;
-    let _bodies = state.request_memory().take(door, 1, None).await.unwrap();
+    let _bodies = state.request_memory().take(door, ACCOUNT / 2, None).await.unwrap();
     let before = oplog_len(&state);
-    let refused = crate::limits::within_request_deadline(Duration::from_millis(500), async {
-        updated(&state, json!({ "_id": 1 }))
-    })
-    .await;
+    let work = WRITES[0].1(state.clone(), 1, 1);
+    let refused = crate::limits::within_request_deadline(Duration::from_millis(500), work).await;
     let refused = refused.unwrap().unwrap_err();
     assert_eq!(refused.code, ErrorCode::Timeout, "{refused:?}");
     assert!(refused.message.contains("very large document"), "{}", refused.message);
     assert_eq!((oplog_len(&state), state.request_memory().refusals()), (before, 1));
+}
+
+/// Any number of such updates may wait: none takes a thread for it, so the request that has the
+/// account goes on to its end, and gives it back. Here twenty times as many wait as the runtime has
+/// threads. They get their turn in the order they came in, and so do the bodies of an insert and of a
+/// read that come between them.
+#[test]
+fn updates_that_wait_leave_the_threads_to_the_request_they_wait_for() {
+    use futures::StreamExt;
+
+    use crate::request_memory::Door;
+    const MANY: usize = 120;
+    const AN_INSERT: usize = 40;
+    const A_READ: usize = 80;
+    for (name, write) in WRITES {
+        let (done, is_done) = mpsc::channel();
+        // Were the threads all taken nothing would end, the runtime's own shutdown neither.
+        std::thread::spawn(move || {
+            let mut runtime = tokio::runtime::Builder::new_multi_thread();
+            let runtime = runtime.worker_threads(2).max_blocking_threads(4).enable_all();
+            runtime.build().unwrap().block_on(async move {
+                let dir = tempfile::tempdir().unwrap();
+                let (state, meta) = very_large(&dir);
+                let memory = Arc::clone(state.request_memory());
+                let bodies = memory.take(Door::Insert, ACCOUNT / 2, None).await.unwrap();
+                let waiting: Vec<_> = (0..MANY)
+                    .map(|nth| {
+                        let (state, x) = (state.clone(), nth as u64);
+                        let (memory, meta) = (Arc::clone(&memory), meta.clone());
+                        // When it wrote, and what the body saw that is served between them.
+                        let mut work: futures::future::BoxFuture<'static, _> =
+                            Box::pin(async move {
+                                let body = match nth {
+                                    AN_INSERT => Some(Door::Insert),
+                                    A_READ => Some(Door::Other),
+                                    _ => None,
+                                };
+                                if let Some(door) = body {
+                                    let _body = memory.take(door, ACCOUNT, None).await.unwrap();
+                                    let id = DocId::Int64(1);
+                                    let doc = state.engine.get(&meta, &id).unwrap().unwrap();
+                                    let x = doc.get("x").unwrap();
+                                    let x = x.as_i64().or(x.as_i32().map(i64::from));
+                                    assert_eq!(x, Some(nth as i64 - 1), "a body in its turn");
+                                    return None;
+                                }
+                                let answer = write(state, 1, x).await.unwrap();
+                                assert_eq!(answer["modified"], 1);
+                                let stamp = answer["stamp"].as_str().unwrap();
+                                Some(kimmy_core::DocVersion::decode(stamp).unwrap().stamp())
+                            });
+                        // They come one after the other, each on a worker of its own if it may.
+                        assert!(futures::FutureExt::now_or_never(&mut work).is_none());
+                        tokio::spawn(work)
+                    })
+                    .collect();
+                // The request that has the account waits for something and goes on.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    drop(bodies);
+                });
+                let mut waiting = futures::stream::iter(waiting).buffered(MANY);
+                let mut wrote = Vec::new();
+                while let Some(ended) = waiting.next().await {
+                    wrote.extend(ended.unwrap());
+                }
+                assert_eq!(wrote.len(), MANY - 2);
+                assert!(wrote.is_sorted(), "those that came first write first");
+                assert_eq!(memory.held(), 0);
+            });
+            let _ = done.send(());
+        });
+        let ended = is_done.recv_timeout(Duration::from_secs(60));
+        ended.unwrap_or_else(|e| panic!("{name}: {e}: the updates that wait keep each other"));
+    }
 }

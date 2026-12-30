@@ -289,7 +289,9 @@ impl crate::Engine {
             let Some(raw) = docs.get((coll.id.0, key.as_slice()))? else { continue };
             let Some(stored) = crate::codec::doc_record_raw_parts(raw.value())? else { continue };
             // What cannot be read is refused by the write itself.
-            most = most.max(memory_of_stored(&stored, ordinary).unwrap_or(0));
+            let look = || memory_of_stored(&stored, ordinary).unwrap_or(0);
+            let long = raw.value().len() > ORDINARY_STATE_BYTES;
+            most = most.max(if long { crate::blocking(look) } else { look() });
         }
         Ok(if most > ordinary { most } else { 0 })
     }

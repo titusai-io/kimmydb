@@ -13,9 +13,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
@@ -418,6 +418,16 @@ impl Tally {
     }
 }
 
+/// What one request asks an [`Account`] for, in units.
+#[derive(Clone, Copy, Debug)]
+struct Ask {
+    whole: u32,
+    /// How much of that comes from the three quarters that are not for inserts alone.
+    of_others: u32,
+    /// It has [`Self::of_others`] only until it is in line for the whole, and not until its end.
+    until_in_line: bool,
+}
+
 /// What the requests of a node take shares of, in the order in which they ask.
 #[derive(Debug)]
 struct Account {
@@ -441,6 +451,32 @@ impl Account {
         whole - whole / 4
     }
 
+    /// What a request asks for that needs `bytes` for the `door`.
+    fn ask(door: Door, bytes: usize) -> Ask {
+        let whole = units(bytes);
+        let of_others = match door {
+            Door::Insert | Door::Vectors => 0,
+            Door::Filter | Door::Other => whole,
+        };
+        Ask { whole, of_others, until_in_line: false }
+    }
+
+    /// `ask`, or all there is for its kind where it is more.
+    fn at_most(&self, ask: Ask) -> Ask {
+        let most = if ask.of_others > 0 { Self::for_others(self.whole) } else { self.whole };
+        Ask { whole: ask.whole.min(most), of_others: ask.of_others.min(most), ..ask }
+    }
+
+    /// What the update of a very large document asks for, whose copies take `bytes`: three quarters
+    /// of the account at most, so it has room beside reads that have a quarter. Those can go on for
+    /// long. Where they have more it waits for them in their line, where no insert waits behind it.
+    /// Once they have no more it is in the line of all, and a read that comes later is behind it
+    /// there. So it need not keep the reads out after that, nor the next update.
+    fn ask_of_an_update(&self, bytes: usize) -> Ask {
+        let whole = units(bytes).min(Self::for_others(self.whole));
+        Ask { whole, of_others: whole.saturating_sub(self.whole / 4), until_in_line: true }
+    }
+
     fn bytes(&self) -> usize {
         self.whole as usize * UNIT
     }
@@ -450,42 +486,46 @@ impl Account {
         (self.whole as usize).saturating_sub(self.shares.available_permits()) * UNIT
     }
 
-    /// Take `bytes` for the `door` if they are there now.
-    fn take_now(&self, door: Door, bytes: usize) -> Option<Held> {
-        let now = |of: &Arc<Semaphore>| Arc::clone(of).try_acquire_many_owned(units(bytes)).ok();
-        let other = match door {
-            Door::Insert | Door::Vectors => None,
-            Door::Filter | Door::Other => Some(now(&self.others)?),
+    /// Take what `ask` says if it is there now, and no request waits for it.
+    fn take_now(&self, ask: Ask) -> Option<Held> {
+        let now = |of: &Arc<Semaphore>, share| Arc::clone(of).try_acquire_many_owned(share).ok();
+        let other = match ask.of_others {
+            0 => None,
+            share => Some(now(&self.others, share)?),
         };
-        Some(Held { whole: now(&self.shares)?, other, keeps: u32::MAX })
+        let whole = now(&self.shares, ask.whole)?;
+        Some(Held { whole, other: other.filter(|_| !ask.until_in_line), keeps: u32::MAX })
     }
 
-    /// Take `bytes`, or all there is for its `door` where it is more: such a request goes on when no
-    /// other of its kind holds anything, and is not refused for its size. Requests are served in
-    /// the order they came, so one that takes much is not passed by all that take less.
+    /// Take what `ask` says, or all there is for its kind where it is more: such a request goes on
+    /// when no other of its kind holds anything, and is not refused for its size. Requests are
+    /// served in the order they came, so one that takes much is not passed by all that take less.
     ///
     /// The wait is nine tenths of the time the request has left until `until`. An ordinary load of
     /// large bodies waits this long for the writer as well, and one that waits holds nothing that
     /// another needs. The last tenth is for the refusal, which is then the one that says why. The
     /// error is how long it waited.
-    async fn take(
-        &self,
-        door: Door,
-        bytes: usize,
-        until: Option<Instant>,
-    ) -> Result<Held, Duration> {
-        let share = |most: u32| units(bytes).min(most);
+    async fn take(&self, ask: Ask, until: Option<Instant>) -> Result<Held, Duration> {
+        let ask = self.at_most(ask);
         let left = until.map(|at| at.saturating_duration_since(Instant::now()));
         let wait = left.unwrap_or(WAIT_WITHOUT_DEADLINE) * 9 / 10;
         let turn = async {
-            let (share, other) = match door {
-                Door::Insert | Door::Vectors => (share(self.whole), None),
-                Door::Filter | Door::Other => {
-                    let share = share(Self::for_others(self.whole));
-                    (share, Some(Arc::clone(&self.others).acquire_many_owned(share).await?))
-                }
+            let mut other = match ask.of_others {
+                0 => None,
+                share => Some(Arc::clone(&self.others).acquire_many_owned(share).await?),
             };
-            let whole = Arc::clone(&self.shares).acquire_many_owned(share).await?;
+            let whole = Arc::clone(&self.shares).acquire_many_owned(ask.whole);
+            // Without a bound on what one turn of the task may do, so that it is in line once it was
+            // asked, and not only told to come again.
+            let mut whole = pin!(tokio::task::unconstrained(whole));
+            let now = poll_fn(|cx| Poll::Ready(whole.as_mut().poll(cx))).await;
+            if ask.until_in_line {
+                other = None;
+            }
+            let whole = match now {
+                Poll::Ready(whole) => whole?,
+                Poll::Pending => whole.await?,
+            };
             Ok::<_, tokio::sync::AcquireError>(Held { whole, other, keeps: u32::MAX })
         };
         match tokio::time::timeout(wait, turn).await {
@@ -585,7 +625,7 @@ impl RequestMemory {
         bytes: usize,
         until: Option<Instant>,
     ) -> Result<Held, ApiError> {
-        self.account.take(door, bytes, until).await.map_err(|waited| {
+        self.account.take(Account::ask(door, bytes), until).await.map_err(|waited| {
             self.refuse(format!(
                 "the body of this request takes up to {} MB of memory once it is parsed, and the \
                  bodies of other requests have what it waited {:.1} s for; nothing was read or \
@@ -596,28 +636,22 @@ impl RequestMemory {
         })
     }
 
-    /// Take `bytes` for the update of a very large document, or the whole account where it is more,
-    /// before the update asks for the writer (ADR-334): the bodies that are being parsed and answered
-    /// and the copies of such a document do not fit a small member together. The update must hold
-    /// nothing of the account yet, or two of them could wait for each other.
-    ///
-    /// The thread waits, as it does for the writer after this. Outside a runtime with threads to
-    /// spare nothing could end the wait, so there is none and the update goes on without.
-    fn take_for_an_update(
+    /// Take `bytes` for the update of a very large document, or three quarters of the account where it
+    /// is more ([`Account::ask_of_an_update`]), before the update asks for the writer (ADR-334): the
+    /// bodies that are being parsed and answered and the copies of such a document do not fit a small
+    /// member together. The update must hold nothing of the account yet, or two of them could wait for
+    /// each other.
+    async fn take_for_an_update(
         &self,
         bytes: usize,
         until: Option<Instant>,
-    ) -> Result<Option<Held>, ApiError> {
-        if let Some(held) = self.account.take_now(Door::Insert, bytes.min(self.bytes())) {
-            return Ok(Some(held));
+    ) -> Result<Held, ApiError> {
+        let ask = self.account.ask_of_an_update(bytes);
+        // Not before one that waits: that has what there is set aside for it.
+        if let Some(held) = self.account.take_now(ask) {
+            return Ok(held);
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return Ok(None) };
-        if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
-            return Ok(None);
-        }
-        let turn = self.account.take(Door::Insert, bytes, until);
-        let turn = kimmy_storage::blocking(|| runtime.block_on(turn));
-        turn.map(Some).map_err(|waited| {
+        self.account.take(ask, until).await.map_err(|waited| {
             self.refuse(format!(
                 "this update changes a very large document and takes up to {} MB of memory, and the \
                  bodies of other requests have what it waited {:.1} s for; nothing was written",
@@ -630,7 +664,7 @@ impl RequestMemory {
     /// A place in the line for a body of `bytes`. Where there is none the body is refused at once.
     fn line_up(&self, door: Door, bytes: usize, from: Connection) -> Result<Held, ApiError> {
         let unread = from.unread(bytes, self.bytes()).min(self.bytes());
-        self.line.take_now(door, unread).ok_or_else(|| {
+        self.line.take_now(Account::ask(door, unread)).ok_or_else(|| {
             self.refuse(
                 "the bodies of other requests that wait for their turn have all the memory there \
                  is for waiting; nothing was read or written"
@@ -663,7 +697,7 @@ impl RequestMemory {
         bytes: usize,
         until: Option<Instant>,
     ) -> Result<Held, ApiError> {
-        self.room.take(door, bytes, until).await.map_err(|waited| {
+        self.room.take(Account::ask(door, bytes), until).await.map_err(|waited| {
             self.refuse(format!(
                 "the bodies of other requests that came first have all the memory there is for \
                  bodies that arrive, which this one waited {:.1} s for; nothing was read or written",
@@ -1065,24 +1099,54 @@ pub(crate) fn settle() {
     });
 }
 
+/// That a write by a filter may go to the engine: [`before_an_update`] has been asked, or the write is
+/// a removal. No such write can be made without one, so no route can leave the question out.
+pub(crate) struct Room {
+    /// What is given back when the write is done.
+    _held: Option<Held>,
+    of_an_update: bool,
+}
+
+impl Room {
+    /// A removal makes no copy of its document.
+    pub(crate) fn of_a_removal() -> Self {
+        Self { _held: None, of_an_update: false }
+    }
+
+    /// Hold it to the write that it is used for.
+    pub(crate) fn is_for(&self, an_update: bool) {
+        debug_assert_eq!(self.of_an_update, an_update, "the room of another kind of write");
+    }
+}
+
 /// The share of the bodies' memory that an update of what `candidates` name takes before it asks for
 /// the writer, and gives back when it is done: none for an ordinary one, and none for a request whose
 /// own body has a share already.
-pub(crate) fn before_an_update(
+///
+/// It waits as a body does for its share, and no thread waits with it: who has the share may need one
+/// to go on, and there can be more updates that wait than the node has threads. What the document is
+/// when the writer comes to it is not looked at again. The write goes on with what it has.
+pub(crate) async fn before_an_update(
     state: &crate::state::SharedState,
     meta: &kimmy_storage::CollectionMeta,
     candidates: &kimmy_storage::Candidates,
-) -> Result<Option<Held>, ApiError> {
+) -> Result<Room, ApiError> {
+    let without = Room { _held: None, of_an_update: true };
     if KEPT.try_with(|kept| kept.borrow().is_some()).unwrap_or(false) {
-        return Ok(None);
+        return Ok(without);
     }
-    match state.engine.memory_of_an_update(meta, candidates)? {
-        0 => Ok(None),
-        bytes => {
-            let until = crate::limits::request_time_left().map(|left| Instant::now() + left);
-            state.request_memory().take_for_an_update(bytes, until)
-        }
+    let look = || state.engine.memory_of_an_update(meta, candidates);
+    // One `_id` is one read, as short as that of a `find`. A list of them can be long.
+    let bytes = match candidates {
+        kimmy_storage::Candidates::Keys(keys) if keys.len() > 1 => kimmy_storage::blocking(look)?,
+        _ => look()?,
+    };
+    if bytes == 0 {
+        return Ok(without);
     }
+    let until = crate::limits::request_time_left().map(|left| Instant::now() + left);
+    let held = state.request_memory().take_for_an_update(bytes, until).await?;
+    Ok(Room { _held: Some(held), ..without })
 }
 
 /// The target of the event of a request that [`settle`]s.
@@ -1472,6 +1536,51 @@ mod tests {
         let all = memory.take(Door::Insert, 5_000 * KIB, None).await.unwrap();
         assert_eq!(memory.held(), 100 * KIB, "an insert may have it all");
         drop(all);
+        assert_eq!(memory.held(), 0);
+    }
+
+    /// A read can go on for as long as its request may. The update of a very large document has room
+    /// beside reads that have a quarter of the account, and where they have more, only other reads and
+    /// updates wait behind it (ADR-334). After that it has its place among all.
+    #[tokio::test]
+    async fn an_update_that_waits_for_the_reads_keeps_no_insert_waiting() {
+        let memory = account(100);
+        let large = |kib: usize| memory.take_for_an_update(kib * KIB, None);
+        let read = memory.take(Door::Other, 25 * KIB, None).await.unwrap();
+        let update = soon(large(5_000)).await.expect("it has room beside the read").unwrap();
+        assert_eq!(memory.held(), 100 * KIB, "three quarters and the read");
+        assert!(soon(memory.take(Door::Insert, KIB, None)).await.is_none(), "all is held");
+        drop(update);
+
+        let more = memory.take(Door::Other, KIB, None).await.unwrap();
+        let mut update = Box::pin(large(5_000));
+        assert!(soon(&mut update).await.is_none(), "the reads have more than a quarter");
+        let mut next = Box::pin(memory.take(Door::Other, 30 * KIB, None));
+        assert!(soon(&mut next).await.is_none(), "a read comes after it");
+        for _ in 0..3 {
+            let bulk = soon(memory.take(Door::Insert, 74 * KIB, None)).await;
+            drop(bulk.expect("an insert does not wait behind it").unwrap());
+        }
+
+        // When the reads have no more than a quarter it is in line with the inserts.
+        let bulk = memory.take(Door::Insert, 70 * KIB, None).await.unwrap();
+        drop(more);
+        assert!(soon(&mut update).await.is_none(), "the insert has what it needs");
+        let mut last = Box::pin(memory.take(Door::Insert, KIB, None));
+        assert!(soon(&mut last).await.is_none(), "now an insert that comes later is behind it");
+        drop(bulk);
+        let update = soon(&mut update).await.expect("its turn").unwrap();
+        assert_eq!(memory.held(), 100 * KIB);
+        drop((read, update));
+        let (last, next) = (soon(&mut last).await.unwrap(), soon(&mut next).await.unwrap());
+        assert_eq!(memory.held(), 31 * KIB);
+        drop((last, next));
+
+        // One that takes a quarter or less waits for no read at all.
+        let read = memory.take(Door::Other, 5_000 * KIB, None).await.unwrap();
+        let update = soon(large(25)).await.expect("the inserts' quarter is there").unwrap();
+        assert_eq!(memory.held(), 100 * KIB);
+        drop((read, update));
         assert_eq!(memory.held(), 0);
     }
 

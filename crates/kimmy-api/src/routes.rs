@@ -1521,7 +1521,7 @@ async fn find_and_modify(
         if_stamp: body.if_stamp,
         array_filters: body.array_filters,
     };
-    let answer = exec::find_and_modify(&state, &auth, &db, &coll, spec)?;
+    let answer = exec::find_and_modify(&state, &auth, &db, &coll, spec).await?;
     // It is counted among what waits to be sent. The write is done, so it does not wait for room.
     let client = client.map(|Extension(ConnectInfo(client))| client);
     let answer = crate::limits::ChunkedBody::from_vec(answer.into_bytes());
@@ -1560,7 +1560,7 @@ async fn update_docs(
         if_stamp: body.if_stamp,
         array_filters: body.array_filters,
     };
-    Ok(Json(exec::update_owned(&state, &auth, &db, &coll, body.update, params)?))
+    Ok(Json(exec::update_owned(&state, &auth, &db, &coll, body.update, params).await?))
 }
 
 #[derive(Deserialize)]

@@ -1730,11 +1730,11 @@ async fn start_and_serve(
             let period = std::time::Duration::from_millis(250);
             loop {
                 let t = std::time::Instant::now();
+                // This wakes on a member that has nothing else to do, and that is when nobody gives back what a large
+                // request freed. The time it takes is part of what is measured, as it keeps a worker busy.
+                crate::allocator::give_back_what_was_freed_before();
                 tokio::time::sleep(period).await;
                 state.metrics.record_runtime_stall(t.elapsed().saturating_sub(period));
-                // Not a part of what it measures: this wakes on a member that has nothing else to do, and that is
-                // when nobody gives back what a large request freed.
-                crate::allocator::give_back_what_was_freed_before();
             }
         })
     };

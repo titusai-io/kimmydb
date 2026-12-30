@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::error::ApiError;
 use crate::json::{document_to_json, json_to_bson_owned, json_to_document, json_to_document_owned};
+use crate::request_memory::{Room, before_an_update};
 use crate::state::{Auth, SharedState};
 use crate::unsent::Rooms;
 
@@ -2924,7 +2925,7 @@ impl WriteParams {
     }
 }
 
-pub fn update(
+pub async fn update(
     state: &SharedState,
     auth: &Auth,
     db: &str,
@@ -2932,23 +2933,71 @@ pub fn update(
     update_json: &Value,
     params: WriteParams,
 ) -> Result<Value, ApiError> {
-    update_owned(state, auth, db, coll, update_json.clone(), params)
+    update_owned(state, auth, db, coll, update_json.clone(), params).await
 }
 
 /// [`update`], for a caller that has the JSON for nothing else: it is gone when the update has been
 /// made of it.
-pub fn update_owned(
+pub async fn update_owned(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    update_json: Value,
+    params: WriteParams,
+) -> Result<Value, ApiError> {
+    let (span, multi) = (op_span("update", db, Some(coll)), params.multi);
+    let planned = span.in_scope(|| plan_update(state, auth, db, coll, update_json, params))?;
+    let write = match planned {
+        Planned::Write(write) => write,
+        Planned::Explained(answer) => return Ok(answer),
+    };
+    let room = before_an_update(state, &write.meta, &write.candidates).await?;
+    span.in_scope(|| {
+        // Until its first commit (the engine sets the deadline aside from then on: ADR-266).
+        let _work = crate::limits::work_scope(state);
+        let outcome = write_matching(state, *write, room)?;
+        // The answer is built from counts, but nothing after the engine's commits may be cut.
+        let _written = deadline::Deadline::suspend();
+
+        let mut body = json!({
+            "matched": outcome.matched,
+            "modified": outcome.modified,
+            "commits": outcome.commits,
+        });
+        if let Some(version) = single_version(multi, &outcome) {
+            put_version(&mut body, version);
+        }
+        Ok(body)
+    })
+}
+
+/// What an update has to do, or its answer where it is only explained.
+enum Planned {
+    Write(Box<FilteredWrite>),
+    Explained(Value),
+}
+
+/// A filtered write as it is before it asks for the writer. An update takes its [`Room`] between this
+/// and the write, and may wait for that, so the two are not one function (ADR-334).
+struct FilteredWrite {
+    meta: CollectionMeta,
+    candidates: kimmy_storage::Candidates,
+    modify: Modify,
+    /// How many matches it writes, or all of them.
+    stop_after: Option<usize>,
+}
+
+fn plan_update(
     state: &SharedState,
     auth: &Auth,
     db: &str,
     coll: &str,
     update_json: Value,
     mut params: WriteParams,
-) -> Result<Value, ApiError> {
+) -> Result<Planned, ApiError> {
     // One date for every `$$NOW` of the request's filter, update and `arrayFilters`.
     let _clock = kimmy_query::expr::RequestClock::open();
-    let _span = op_span("update", db, Some(coll)).entered();
-    // Until its first commit (the engine sets the deadline aside from then on: ADR-266).
     let _work = crate::limits::work_scope(state);
     let (multi, explain) = (params.multi, params.explain);
     let meta = authorize(state, auth, Action::Write, db, coll)?;
@@ -2969,12 +3018,12 @@ pub fn update_owned(
     // has always carried.
     if explain {
         let stats = visit_matching(state, &meta, &filter, Order::Any, stop_after, |_, _| {})?;
-        return Ok(json!({
+        return Ok(Planned::Explained(json!({
             "matched": 0,
             "modified": 0,
             "commits": 0,
             "explain": stats.to_json(),
-        }));
+        })));
     }
 
     // Match and write in one transaction. This used to collect the targets
@@ -2995,19 +3044,7 @@ pub fn update_owned(
         failures: Default::default(),
         memory: state.aggregate_memory().expressions().clone(),
     };
-    let outcome = write_matching(state, &meta, candidates, modify, stop_after)?;
-    // The answer is built from counts, but nothing after the engine's commits may be cut.
-    let _written = deadline::Deadline::suspend();
-
-    let mut body = json!({
-        "matched": outcome.matched,
-        "modified": outcome.modified,
-        "commits": outcome.commits,
-    });
-    if let Some(version) = single_version(multi, &outcome) {
-        put_version(&mut body, version);
-    }
-    Ok(body)
+    Ok(Planned::Write(Box::new(FilteredWrite { meta, candidates, modify, stop_after })))
 }
 
 /// An update body and the request's `arrayFilters`, parsed together: the
@@ -3195,28 +3232,23 @@ struct Gathering<'a> {
 /// lets it ([`kimmy_storage::Engine::modify_first`]).
 fn write_matching(
     state: &SharedState,
-    meta: &CollectionMeta,
-    candidates: kimmy_storage::Candidates,
-    modify: Modify,
-    stop_after: Option<usize>,
+    write: FilteredWrite,
+    room: Room,
 ) -> Result<kimmy_storage::ModifyManyOutcome, ApiError> {
-    // A removal makes no copy of its document.
-    let _room = match modify.update {
-        Some(_) => crate::request_memory::before_an_update(state, meta, &candidates)?,
-        None => None,
-    };
+    let FilteredWrite { meta, candidates, modify, stop_after } = write;
+    room.is_for(modify.update.is_some());
     // A scan's candidates, and a multikey range's fallback, are the whole
     // collection walked in the write transaction: off the async worker
     // (ADR-199).
     kimmy_storage::blocking(|| {
         if let Some(gathering) = Gathering::of(state, &candidates, &modify) {
-            return state.engine.modify_where(meta, &candidates, &gathering, stop_after);
+            return state.engine.modify_where(&meta, &candidates, &gathering, stop_after);
         }
         if stop_after == Some(1) {
             let spec: Arc<dyn kimmy_storage::ModifySpec + Send + Sync> = Arc::new(modify);
-            return state.engine.modify_first(meta, &Arc::new(candidates), &spec);
+            return state.engine.modify_first(&meta, &Arc::new(candidates), &spec);
         }
-        state.engine.modify_where(meta, &candidates, &modify, stop_after)
+        state.engine.modify_where(&meta, &candidates, &modify, stop_after)
     })
     .map_err(ApiError::from)
 }
@@ -3466,18 +3498,31 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-pub fn find_and_modify(
+pub async fn find_and_modify(
+    state: &SharedState,
+    auth: &Auth,
+    db: &str,
+    coll: &str,
+    spec: FindAndModifySpec,
+) -> Result<String, ApiError> {
+    let span = op_span("find_and_modify", db, Some(coll));
+    let write = span.in_scope(|| plan_find_and_modify(state, auth, db, coll, spec))?;
+    let room = match write.modify.update {
+        Some(_) => before_an_update(state, &write.meta, &write.candidates).await?,
+        None => Room::of_a_removal(),
+    };
+    span.in_scope(|| find_and_write(state, write, room))
+}
+
+fn plan_find_and_modify(
     state: &SharedState,
     auth: &Auth,
     db: &str,
     coll: &str,
     mut spec: FindAndModifySpec,
-) -> Result<String, ApiError> {
+) -> Result<FilteredWrite, ApiError> {
     // One date for every `$$NOW` of the request's filter, update and `arrayFilters`.
     let _clock = kimmy_query::expr::RequestClock::open();
-    let _span = op_span("find_and_modify", db, Some(coll)).entered();
-    // The match is found, and sorted, in the write transaction before anything is
-    // written, so a stop there writes nothing (ADR-266).
     let _work = crate::limits::work_scope(state);
     let meta = authorize(state, auth, Action::Write, db, coll)?;
     refuse_if_append_only(&meta, db, coll, "find_and_modify")?;
@@ -3603,21 +3648,32 @@ pub fn find_and_modify(
     }
     let answer = ReturnedImage { projection, image: spec.return_document };
     let modify = Modify {
-        filter: Arc::clone(&filter),
+        filter,
         sort,
         update,
         upsert: upsert_doc,
         now,
         expected,
-        answer: Some(answer.clone()),
+        answer: Some(answer),
         failures,
         memory: state.aggregate_memory().expressions().clone(),
     };
+    Ok(FilteredWrite { meta, candidates, modify, stop_after: Some(1) })
+}
 
-    let _room = match modify.update {
-        Some(_) => crate::request_memory::before_an_update(state, &meta, &candidates)?,
-        None => None,
-    };
+/// The write of a [`find_and_modify`], and its answer.
+fn find_and_write(
+    state: &SharedState,
+    write: FilteredWrite,
+    room: Room,
+) -> Result<String, ApiError> {
+    // The match is found, and sorted, in the write transaction before anything is
+    // written, so a stop there writes nothing (ADR-266).
+    let _work = crate::limits::work_scope(state);
+    let FilteredWrite { meta, candidates, modify, .. } = write;
+    let remove = modify.update.is_none();
+    room.is_for(!remove);
+    let (filter, answer) = (Arc::clone(&modify.filter), modify.answer.clone());
 
     // The last look before the transaction: an upsert on a primary key that is not there
     // examines no document, so nothing in the engine would tick, and a request with no time
@@ -3645,7 +3701,10 @@ pub fn find_and_modify(
         outcome.after.as_ref().and_then(|doc| doc.get(kimmy_storage::ID_FIELD)).cloned();
     let document = match outcome.answer.take() {
         Some(made) => made,
-        None => answer.make(&filter, &mut outcome)?,
+        None => match answer {
+            Some(answer) => answer.make(&filter, &mut outcome)?,
+            None => "null".into(),
+        },
     };
 
     // `modified` as `/update` counts it (ADR-208): 1 when an existing
@@ -3667,7 +3726,7 @@ pub fn find_and_modify(
         // names. A removal produces a tombstone's stamp, which nothing can
         // be conditional on, so it is reported only for a document that
         // still exists.
-        if !spec.remove {
+        if !remove {
             put_version(&mut body, version);
         }
     }
@@ -3711,7 +3770,8 @@ pub fn delete(
         failures: Default::default(),
         memory: state.aggregate_memory().expressions().clone(),
     };
-    let outcome = write_matching(state, &meta, candidates, modify, stop_after)?;
+    let write = FilteredWrite { meta, candidates, modify, stop_after };
+    let outcome = write_matching(state, write, Room::of_a_removal())?;
     // The answer is built from counts, but nothing after the engine's commits may be cut.
     let _written = deadline::Deadline::suspend();
 
@@ -6905,6 +6965,23 @@ mod tests {
     // collect_matching routing — the guards that decide which scan runs
     // -----------------------------------------------------------------------
 
+    /// What `work` answers, which does not wait for anything.
+    pub(super) fn at_once<F: Future>(work: F) -> F::Output {
+        futures::FutureExt::now_or_never(work).expect("it does not wait")
+    }
+
+    /// [`super::update`], which does not wait.
+    pub(super) fn update(
+        state: &SharedState,
+        auth: &Auth,
+        db: &str,
+        coll: &str,
+        update_json: &Value,
+        params: WriteParams,
+    ) -> Result<Value, ApiError> {
+        at_once(super::update(state, auth, db, coll, update_json, params))
+    }
+
     pub(super) fn live_state(dir: &tempfile::TempDir) -> SharedState {
         let engine = std::sync::Arc::new(
             kimmy_storage::Engine::open(&dir.path().join("kimmy.redb")).unwrap(),
@@ -7537,7 +7614,7 @@ mod tests {
         assert_eq!(kimmy_query::expr::clock_reads() - before, 1, "update");
 
         let before = kimmy_query::expr::clock_reads();
-        find_and_modify(
+        at_once(find_and_modify(
             &state,
             &superuser(),
             "app",
@@ -7553,7 +7630,7 @@ mod tests {
                 if_stamp: None,
                 array_filters,
             },
-        )
+        ))
         .unwrap();
         assert_eq!(kimmy_query::expr::clock_reads() - before, 1, "find_and_modify");
 

@@ -551,10 +551,14 @@ as that of [the merge state of one write](#memory-of-the-merge-state-of-a-wide-d
   keep them out.
 - **The update of a very large document takes from this account too**
   ([ADR-334](decisions.md#adr-334--a-small-member-holds-less-for-its-file-and-very-large-updates-share-the-memory-of-the-bodies)).
-  An `update` or a `find_and_modify` that names its document by `_id` takes what the copies of the document take in memory, or the
-  whole account where that is more, before it waits for the writer. It does so from an eighth of the account on: with 1 GiB of memory
-  14 MiB of copies, which is some 250 KiB of order lines, with 4 GiB 100 MiB or 1.7 MiB of them. While such an update waits or runs,
-  other large bodies may wait for it, and small requests do not. The update of any smaller document takes nothing.
+  An `update` or a `find_and_modify` that names its document by `_id` takes what the copies of the document take in memory, or three
+  quarters of the account where that is more, before it waits for the writer. It does so from an eighth of the account on: with 1 GiB of
+  memory 14 MiB of copies, which is some 250 KiB of order lines, with 4 GiB 100 MiB or 1.7 MiB of them. It waits for nine tenths of its
+  time at most and is then answered `503 timeout`, with nothing written. It does not wait for reads that have no more than a quarter of the
+  account together, and while it waits for those that have more, no insert waits behind it. Otherwise large bodies that come after it may
+  wait for it. Small requests never do. The update of any smaller document takes nothing. Neither does one whose own body
+  has a share already, from 256 KiB on by the count above, which is some 70 fields or 200 values in a list: such an update of a very large
+  document meets the bodies of other requests as it did before.
 - `kimmy_request_body_memory_held_bytes` is what is held now, and `kimmy_request_body_memory_refusals_total` counts the requests that
   were refused. A rise in it is more large bodies at one time than the member has memory for. Send smaller ones, or fewer at once, or give the
   member more memory.

@@ -149,9 +149,13 @@ fn main() -> Result<()> {
                 }
                 None => None,
             };
+            // What it holds for the database file follows the memory here too (ADR-334).
+            let held = cachemem::held_for_the_file(&aggmem::detect_system());
+            let open_options = kimmy_storage::OpenOptions::new()
+                .held_for_the_file(usize::try_from(held).unwrap_or(usize::MAX));
             let open_options = match floor {
-                Some(floor) => kimmy_storage::OpenOptions::new().epoch_floor(floor),
-                None => kimmy_storage::OpenOptions::new(),
+                Some(floor) => open_options.epoch_floor(floor),
+                None => open_options,
             };
 
             eprintln!(

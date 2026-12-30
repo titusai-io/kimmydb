@@ -550,6 +550,7 @@ async fn mcp_shared_exec_enforces_append_only_and_metrics_exposes_replicated_mut
         &json!({ "$set": { "v": 2 } }),
         kimmy_api::exec::WriteParams { filter: Some(json!({ "_id": "m1" })), ..Default::default() },
     )
+    .await
     .unwrap_err();
     assert_eq!(err.code, kimmy_api::error::ErrorCode::AppendOnlyCollection);
 

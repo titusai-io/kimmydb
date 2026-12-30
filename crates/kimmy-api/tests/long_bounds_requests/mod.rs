@@ -37,6 +37,11 @@ pub fn collection(
     engine.insert_many(&engine.get_collection("app", name).unwrap(), docs).unwrap();
 }
 
+/// What `work` answers, which does not wait for anything.
+fn at_once<T>(work: impl Future<Output = T>) -> T {
+    futures::FutureExt::now_or_never(work).expect("it does not wait")
+}
+
 /// The requests that read or write over an index.
 #[derive(Clone, Copy, Debug)]
 pub enum Ask {
@@ -59,7 +64,7 @@ pub fn ask(state: &kimmy_api::SharedState, coll: &str, what: Ask, filter: &Value
             sort,
             ..Default::default()
         };
-        exec::find_and_modify(state, &root(), "app", coll, spec)
+        at_once(exec::find_and_modify(state, &root(), "app", coll, spec))
             .map(|answer| serde_json::from_str(&answer).unwrap())
     };
     match what {
@@ -75,7 +80,7 @@ pub fn ask(state: &kimmy_api::SharedState, coll: &str, what: Ask, filter: &Value
         }
         Ask::Update { multi } => {
             let params = WriteParams { filter, multi, ..Default::default() };
-            exec::update(state, &root(), "app", coll, &update, params)
+            at_once(exec::update(state, &root(), "app", coll, &update, params))
         }
         Ask::FindAndModify => found_and_modified(None),
         Ask::FindAndModifySorted => found_and_modified(Some(json!({ "b": 1, "_id": -1 }))),

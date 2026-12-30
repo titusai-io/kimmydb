@@ -5,7 +5,7 @@
 //! every client write reaches `resolve_for_write`. This scans the non-test source of `exec.rs` for every call of an engine writer
 //! and requires its function to authorize for `Write` (or to be the sink writer, whose plan `plan_sink` resolves for a write), and
 //! requires `authorize` and `plan_sink` to reach `resolve_for_write`. The MCP's write tools call these functions (`exec::insert`,
-//! `insert_many`, `update`, `delete`, `aggregate_value_held`), which is asserted too. A new door added without the refusal fails here.
+//! `insert_many`, `update_owned`, `delete`, `aggregate_value_held`), which is asserted too. A new door added without the refusal fails here.
 
 use std::path::Path;
 
@@ -22,9 +22,14 @@ const ENGINE_WRITERS: &[&str] = &[
     "write_documents(",
 ];
 
-/// The function of `exec.rs` that calls an engine writer for its callers: a call of it is a call of one, and its callers are the
-/// doors.
-const HELPER: &str = "write_matching";
+/// The functions of `exec.rs` that call an engine writer for their callers: a call of one is a call of a writer, and their callers
+/// are the doors.
+const HELPERS: &[&str] = &["write_matching", "find_and_write"];
+
+/// The doors that work out what they write in a function of its own, which authorizes for them: an update may wait for memory
+/// between that and the write (ADR-334), and it does in `before_an_update` and nowhere else.
+const PLANNED: &[(&str, &str)] =
+    &[("update_owned", "plan_update"), ("find_and_modify", "plan_find_and_modify")];
 
 /// The functions of `exec.rs` that call one, as `(function, line)`: the client write doors.
 const DOORS: &[&str] = &[
@@ -79,14 +84,15 @@ fn every_client_write_door_authorizes_for_write_and_the_door_refuses_a_supersede
     let mut found: Vec<(String, usize)> = Vec::new();
     for (i, l) in exec.iter().enumerate() {
         let writes = l.contains("state.engine.") && ENGINE_WRITERS.iter().any(|w| l.contains(w));
-        let through_the_helper = l.contains(&format!("{HELPER}(")) && is_fn_line(l).is_none();
+        let through_the_helper =
+            HELPERS.iter().any(|h| l.contains(&format!("{h}("))) && is_fn_line(l).is_none();
         if l.trim_start().starts_with("//") || !(writes || through_the_helper) {
             continue;
         }
         let at =
             (0..=i).rev().find(|j| is_fn_line(&exec[*j]).is_some()).expect("inside a function");
         let function = is_fn_line(&exec[at]).unwrap();
-        if function != HELPER {
+        if !HELPERS.contains(&function.as_str()) {
             found.push((function, i + 1));
         }
     }
@@ -100,7 +106,15 @@ fn every_client_write_door_authorizes_for_write_and_the_door_refuses_a_supersede
         "a client write door that is not in the list (or one that went): add it with its authorize(Write), found at {found:?}"
     );
     for door in DOORS.iter().filter(|d| **d != "write_sink") {
-        let body = body_of(&exec, door);
+        let mut body = body_of(&exec, door);
+        if let Some((_, plan)) = PLANNED.iter().find(|(planned, _)| planned == door) {
+            assert!(
+                body.contains(&format!("{plan}(state, auth,"))
+                    && body.contains("before_an_update(state,"),
+                "`{door}` works out its write with `{plan}`, and takes the memory for it before it writes"
+            );
+            body = body_of(&exec, plan);
+        }
         if matches!(*door, "delete" | "delete_by_id") {
             assert!(
                 body.contains("authorize_delete(state, auth,"),

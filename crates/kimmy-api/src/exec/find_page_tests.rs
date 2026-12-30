@@ -8,7 +8,7 @@ use bson::{Bson, Document, doc};
 use serde_json::{Value, json};
 
 use super::find_page::{DECODED_IN_A_SORT, Held, Made, Page, UNCOUNTED};
-use super::tests::live_state;
+use super::tests::{live_state, update};
 use super::*;
 use crate::error::{ErrorCode, Retry};
 

@@ -50,6 +50,7 @@ fn rejecting_update(state: &State) -> Result<serde_json::Value, ApiError> {
                 &serde_json::json!({ "$set": { "x": 1 } }),
                 params,
             )
+            .await
         }))
         .unwrap()
 }

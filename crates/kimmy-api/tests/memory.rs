@@ -308,6 +308,11 @@ fn a_sorted_page_of_ids_holds_its_sort_keys_and_not_the_documents() {
     );
 }
 
+/// What `work` answers, which does not wait for anything.
+fn at_once<T>(work: impl Future<Output = T>) -> T {
+    futures::FutureExt::now_or_never(work).expect("it does not wait")
+}
+
 /// An update of a document of a `document` collection has it in memory as it was and as the update leaves it, which is what
 /// a member lets it take (ADR-318). A replacement has only the first of the two, and an answer makes no third.
 #[test]
@@ -329,7 +334,7 @@ fn an_update_holds_the_document_twice_and_a_replacement_once() {
 
     let update = |update: serde_json::Value| {
         let params = WriteParams { filter: Some(json!({ "_id": 1 })), ..Default::default() };
-        exec::update(&state, &root(), "app", "lists", &update, params).unwrap()
+        at_once(exec::update(&state, &root(), "app", "lists", &update, params)).unwrap()
     };
     let answer = |update: serde_json::Value, projection, return_document| {
         let spec = FindAndModifySpec {
@@ -339,7 +344,7 @@ fn an_update_holds_the_document_twice_and_a_replacement_once() {
             return_document,
             ..Default::default()
         };
-        let answer = exec::find_and_modify(&state, &root(), "app", "lists", spec).unwrap();
+        let answer = at_once(exec::find_and_modify(&state, &root(), "app", "lists", spec)).unwrap();
         serde_json::from_str(&answer).unwrap()
     };
     let (replacement, set) = (json!({ "z": 1 }), json!({ "$set": { "y": 1 } }));

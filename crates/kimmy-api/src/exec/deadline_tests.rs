@@ -12,7 +12,7 @@ use bson::doc;
 use kimmy_core::deadline::Deadline;
 use serde_json::{Value, json};
 
-use super::tests::{live_state, seed_docs};
+use super::tests::{at_once, live_state, seed_docs, update};
 use super::*;
 use crate::error::ErrorCode;
 
@@ -24,7 +24,7 @@ fn find_and_modify(
     coll: &str,
     spec: FindAndModifySpec,
 ) -> Result<Value, ApiError> {
-    let answer = super::find_and_modify(state, auth, db, coll, spec)?;
+    let answer = at_once(super::find_and_modify(state, auth, db, coll, spec))?;
     Ok(serde_json::from_str(&answer).unwrap())
 }
 

@@ -819,7 +819,8 @@ impl KimmyMcp {
                 &args.collection,
                 args.update,
                 params,
-            ),
+            )
+            .await,
         )
     }
 

@@ -1577,7 +1577,7 @@ async fn a_takeover_after_a_report_waits_for_what_the_winner_was_shaped_by() {
     let hour = std::time::Duration::from_secs(3600);
     let inc = serde_json::json!({ "$inc": { "s": 1 } });
     kimmy_api::limits::within_request_deadline_of(hour, hour, async {
-        kimmy_api::exec::update(&r, &auth, "shop", "orders", &inc, by_id)
+        kimmy_api::exec::update(&r, &auth, "shop", "orders", &inc, by_id).await
     })
     .await
     .unwrap()
