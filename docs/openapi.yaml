@@ -3413,7 +3413,10 @@ paths:
                       keyword half of hybrid search.
       responses:
         "200":
-          description: Stored.
+          description: |
+            Answered. In a collection that the server embeds, a set whose
+            document's text changed while the request ran is not stored, and the
+            server's own vectors stand for it: `stored` is 0 then.
           content:
             application/json:
               schema:
@@ -3422,6 +3425,7 @@ paths:
                 properties:
                   stored:
                     type: integer
+                    description: Number of chunks stored.
                   _id: {}
         "400": { $ref: "#/components/responses/BadRequest" }
         "422": { $ref: "#/components/responses/WrongShape" }
@@ -3505,7 +3509,11 @@ paths:
                             keyword half of hybrid search.
       responses:
         "200":
-          description: Every document's chunk set landed.
+          description: |
+            The batch is stored, whole or not at all. In a collection that the
+            server embeds, the set of a document whose text changed while the
+            request ran is left out, and the server's own vectors stand for it:
+            `stored` is then less than the number of chunks sent.
           content:
             application/json:
               schema:
@@ -3517,7 +3525,10 @@ paths:
                     description: Number of documents in the batch.
                   stored:
                     type: integer
-                    description: Total non-empty chunks stored across the batch.
+                    description: |
+                      Number of chunks stored across the batch. It does not say
+                      for which document a set was left out: read the vectors
+                      back, or put them again.
         "400": { $ref: "#/components/responses/BadRequest" }
         "422": { $ref: "#/components/responses/WrongShape" }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -5076,8 +5087,8 @@ components:
             (ADR-321). It names the nodes it waits for. A node that is gone for
             good counts until its last write is as old as the join retention
             if it is `never_met`, and else until the answering node is started
-            again without it, and then as `never_met`: see operations.md, "Documents that are made and
-            deleted over and over".
+            again without it, and then as `never_met`: see operations.md,
+            "Documents that are made and deleted over and over".
           required: [nodes, unnamed]
           properties:
             nodes:

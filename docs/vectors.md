@@ -375,7 +375,9 @@ curl -XPOST localhost:7878/v1/db/shop/coll/orders/vectors/bulk -H "$A" -d '[
 The bulk route is **all or nothing**: every `_id` (JSON or Extended JSON),
 duplicate `_id`, vector width, searchability, and source-document existence is
 checked up front, all chunk records are encoded outside the write lock, and the
-entire batch lands in one transaction. An empty array `[]` returns
+batch lands in one transaction. One thing can be left out of it: the set of a
+document whose text changed meanwhile, in a collection that the server embeds
+(see below). An empty array `[]` returns
 `{"documents": 0, "stored": 0}` once the collection's vector configuration is
 verified.
 
@@ -428,8 +430,9 @@ member that holds no record of the document at all.
 **`PUT`s of one document at the same time** are all answered `200` where the document is there, and the set that was
 stored last stands, whole. So it is with a change of the document between them: the set is stored for the version that
 the member holds when it stores it. **Where the server embeds the collection and the text changed in between**, the set
-is not stored for the new text. The answer is `200`, the set is not in the count of `stored`, and the server's own
-vectors of the new text stand. In a batch that goes for each document by itself.
+is not stored for the new text. The answer is `200`, the set is not in the count of `stored`, and the vectors are the
+server's own: those of the new text, or the older ones until it has made them. In a batch that goes for each document by
+itself, and the answer does not say for which one: `stored` is less than the number of chunks that were sent.
 
 Requires `write` on the collection — this is derived data about a document you
 can already write, not an administrative act. The document must exist (there is
@@ -445,8 +448,9 @@ and a provider's answer holding one is refused as unusable
 
 `stored` in the answer is what was stored. It is `0`, with status `200`, where
 the document still holds data that a drop of the collection removed and this
-member has not yet swept; a document that is gone answers `404`. A client's
-vectors that were made from removed data are removed
+member has not yet swept, and where the text changed while the request ran in a
+collection that the server embeds; a document that is gone answers `404`. A
+client's vectors that were made from removed data are removed
 ([What a drop removes from the vectors](#what-a-drop-removes-from-the-vectors)).
 **The server cannot make a `byo` vector again: such a document has no vector
 until you write one.** `GET` answers no chunks for a deleted document. During a
