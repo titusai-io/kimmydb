@@ -1839,6 +1839,352 @@ async fn a_refreshed_document_outlives_its_expiry() {
 }
 
 // ---------------------------------------------------------------------------
+// An expiry ends the version it was decided on, and nothing newer (ADR-NNN)
+// ---------------------------------------------------------------------------
+
+/// A collection of each merge policy, named after it.
+const POLICIES: [&str; 2] = ["document", "field"];
+
+/// Documents by their id.
+type Held = std::collections::BTreeMap<String, serde_json::Value>;
+
+/// A short history: a member that is away for some seconds lacks what the others collected.
+const SHORT_HISTORY: &str =
+    "oplog_retention_secs = 8\ntombstone_retention_secs = 600\ngc_interval_secs = 2";
+/// Longer than [`SHORT_HISTORY`] and a pass that collects.
+const PAST_THE_HISTORY: Duration = Duration::from_secs(13);
+
+fn date_in(secs: i64) -> serde_json::Value {
+    serde_json::json!({ "$date": unix_millis() + secs * 1_000 })
+}
+
+/// The documents of `shop.<collection>` that `filter` matches, or `None` where the node does not
+/// serve them now.
+async fn held(
+    client: &reqwest::Client,
+    node: &Node,
+    token: &str,
+    collection: &str,
+    filter: serde_json::Value,
+) -> Option<Held> {
+    let body = serde_json::json!({ "filter": filter, "limit": 500 });
+    let find = client.post(node.url(&format!("/v1/db/shop/coll/{collection}/find")));
+    let (status, answer) = answered(find.bearer_auth(token).json(&body)).await;
+    let documents = (status == "200 -").then(|| answer["documents"].as_array().unwrap().clone())?;
+    Some(documents.into_iter().map(|d| (d["_id"].as_str().unwrap().to_string(), d)).collect())
+}
+
+/// Wait until every node holds exactly `want` in each collection, and say who holds what if not.
+async fn all_hold(client: &reqwest::Client, nodes: &[&Node], want: &[(&str, Held)], what: &str) {
+    let mut tokens = Vec::new();
+    for node in nodes {
+        tokens.push(node.login(client).await);
+    }
+    let deadline = std::time::Instant::now() + patience();
+    loop {
+        let mut wrong = Vec::new();
+        for (node, token) in nodes.iter().zip(&tokens) {
+            for (collection, want) in want {
+                let all = serde_json::json!({});
+                match held(client, node, token, collection, all).await {
+                    Some(held) if held == *want => {}
+                    Some(held) => {
+                        let right = want.iter().filter(|(id, d)| held.get(*id) == Some(d)).count();
+                        wrong.push(format!(
+                            "{collection} on {}: {right} of {}, and {} more",
+                            node.name,
+                            want.len(),
+                            held.len() - right
+                        ));
+                    }
+                    None => wrong.push(format!("{collection} on {}: not served", node.name)),
+                }
+            }
+        }
+        if wrong.is_empty() {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "{what}: {}", wrong.join("; "));
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// A collection of each policy whose documents expire at their `due`, and in each ten documents to
+/// extend, `left`, which nobody touches, and `deleted`. All fall due in `secs`, and every node holds them.
+async fn documents_that_expire(client: &reqwest::Client, nodes: &[&Node], secs: i64) {
+    let token = nodes[0].login(client).await;
+    let ids = (0..10).map(|k| format!("d{k}")).chain(["left".into(), "deleted".into()]);
+    let due = date_in(secs);
+    let documents: Vec<_> = ids
+        .map(|id| serde_json::json!({ "_id": id, "due": due, "v": "first", "made": "at first" }))
+        .collect();
+    let mut want = Vec::new();
+    for policy in POLICIES {
+        let made = serde_json::json!({ "name": policy, "mergePolicy": policy });
+        posted(client, nodes[0], &token, "/v1/db/shop/collections", made).await;
+        let index = serde_json::json!({
+            "name": "ttl_due",
+            "fields": [{ "path": "due" }],
+            "expireAfterSeconds": 0,
+        });
+        let at = format!("/v1/db/shop/coll/{policy}");
+        posted(client, nodes[0], &token, &format!("{at}/indexes"), index).await;
+        let bulk = serde_json::Value::from(documents.clone());
+        posted(client, nodes[0], &token, &format!("{at}/bulk"), bulk).await;
+        let all = serde_json::json!({});
+        want.push((policy, held(client, nodes[0], &token, policy, all).await.unwrap()));
+    }
+    assert!(want.iter().all(|(_, documents)| documents.len() == 12));
+    all_hold(client, nodes, &want, "every member to hold the documents that expire").await;
+}
+
+/// `node`, alone, gives the ten documents a later date, every second one by replacing it whole and
+/// the others by setting the field, and deletes `deleted`. Answers what is to be left of each
+/// collection once all are up again.
+async fn extended_by(client: &reqwest::Client, node: &Node) -> Vec<(&'static str, Held)> {
+    let token = node.login(client).await;
+    let later = date_in(86_400);
+    let mut want = Vec::new();
+    for policy in POLICIES {
+        let at = format!("/v1/db/shop/coll/{policy}");
+        for k in 0..10 {
+            if k % 2 == 0 {
+                let document =
+                    serde_json::json!({ "_id": format!("d{k}"), "due": later, "v": "later" });
+                let put = client.put(node.url(&format!("{at}/docs/d{k}"))).bearer_auth(&token);
+                let (status, answer) = answered(put.json(&document)).await;
+                assert_eq!(status, "200 -", "{answer}");
+            } else {
+                let update = serde_json::json!({
+                    "filter": { "_id": format!("d{k}") },
+                    "update": { "$set": { "due": later, "v": "later" } },
+                });
+                posted(client, node, &token, &format!("{at}/update"), update).await;
+            }
+        }
+        let delete = client.delete(node.url(&format!("{at}/docs/deleted"))).bearer_auth(&token);
+        assert!(delete.send().await.unwrap().status().is_success());
+        let later = serde_json::json!({ "v": "later" });
+        let extended = held(client, node, &token, policy, later).await.unwrap();
+        assert_eq!(extended.len(), 10, "{extended:?}");
+        assert_eq!(extended["d1"]["made"], "at first", "only the fields that were set change");
+        want.push((policy, extended));
+    }
+    want
+}
+
+/// What one member alone was told outlives the expiry of those that could not know of it: B gives
+/// ten documents a later date while A and C are down, and is down itself while A and C expire the
+/// versions that they hold. No member lacks history and none is marked, so no marker guards this.
+/// Once B is back every member holds what B acknowledged, whole, by scan and by index; what B left
+/// alone or deleted stays gone; and a date that is moved back afterwards ends its document
+/// everywhere, though an expiry of an older version of it is known already.
+#[tokio::test]
+#[ignore = "boots a real three-node cluster; run with --ignored"]
+async fn what_one_member_alone_extended_outlives_the_expiry_on_the_others() {
+    let client = reqwest::Client::new();
+    let (mut a, mut b, mut c) = three_nodes(&client).await;
+    for node in [&a, &b, &c] {
+        eventually("the member to clear its first marker", || node.cleared(&client)).await;
+    }
+    let due = std::time::Instant::now() + Duration::from_secs(25);
+    documents_that_expire(&client, &[&a, &b, &c], 25).await;
+
+    stop(&a);
+    stop(&c);
+    let mut want = extended_by(&client, &b).await;
+    stop(&b);
+    assert!(std::time::Instant::now() < due, "PREMISE: B is down before the old dates pass");
+
+    a.restart_with(&[]);
+    c.restart_with(&[]);
+    a.wait_ready(&client).await;
+    c.wait_ready(&client).await;
+    let nothing = POLICIES.map(|policy| (policy, Held::new()));
+    all_hold(&client, &[&a, &c], &nothing, "A and C to expire the versions that they hold").await;
+
+    b.restart_with(&[]);
+    b.wait_ready(&client).await;
+    let what = "every member to hold what B alone was told";
+    all_hold(&client, &[&a, &b, &c], &want, what).await;
+    // Through a few more passes of the expiry.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    all_hold(&client, &[&a, &b, &c], &want, what).await;
+    for node in [&a, &b, &c] {
+        let token = node.login(&client).await;
+        for (policy, want) in &want {
+            let by_index = serde_json::json!({ "due": { "$gt": date_in(0) } });
+            let found = held(&client, node, &token, policy, by_index).await;
+            assert_eq!(found.as_ref(), Some(want), "{policy} on {} by its index", node.name);
+        }
+    }
+
+    let token = c.login(&client).await;
+    for (policy, want) in &mut want {
+        for id in ["d0", "d1"] {
+            let update = serde_json::json!({
+                "filter": { "_id": id },
+                "update": { "$set": { "due": date_in(-1) } },
+            });
+            posted(&client, &c, &token, &format!("/v1/db/shop/coll/{policy}/update"), update).await;
+            want.remove(id).unwrap();
+        }
+    }
+    all_hold(&client, &[&a, &b, &c], &want, "a date that was moved back to end its document").await;
+}
+
+/// Two halves of a cluster that were never up together for longer than the history is kept, and
+/// both were written to: each lacks history of the other, so once they meet every member is marked.
+/// They take each other's state, all are level then, and every mark goes without an operator.
+async fn two_halves_meet(in_the_first: usize) {
+    let client = reqwest::Client::new();
+    let names = ["node-a", "node-b", "node-c"];
+    let ports: Vec<u16> = (0..=in_the_first).map(|_| ports::choose()).collect();
+    let mut nodes = Vec::new();
+    for (i, port) in ports.iter().enumerate() {
+        let seeds: Vec<u16> = ports.iter().copied().filter(|p| p != port).collect();
+        let wait = "catch_up_wait_secs = 5";
+        nodes.push(Node::spawn_configured(names[i], *port, &seeds, SHORT_HISTORY, 2, wait));
+    }
+    for node in &nodes {
+        node.wait_ready(&client).await;
+        eventually("the member to clear its first marker", || node.cleared(&client)).await;
+    }
+    let token = nodes[0].login(&client).await;
+    let mut want = Held::new();
+    let mut write = async |node: &Node, token: &str, ids: std::ops::Range<usize>| {
+        for id in ids.map(|k| format!("w{k}")) {
+            let document = serde_json::json!({ "_id": id, "by": node.name });
+            posted(&client, node, token, "/v1/db/shop/coll/orders/docs", document.clone()).await;
+            want.insert(id, document);
+        }
+        Vec::from([("orders", want.clone())])
+    };
+    let orders = serde_json::json!({ "name": "orders" });
+    posted(&client, &nodes[0], &token, "/v1/db/shop/collections", orders).await;
+    let first = write(&nodes[0], &token, 0..1).await;
+    let all: Vec<&Node> = nodes.iter().collect();
+    all_hold(&client, &all, &first, "every member to hold the first document").await;
+
+    // The first half alone, and then the other one.
+    stop(&nodes[in_the_first]);
+    write(&nodes[0], &token, 1..11).await;
+    tokio::time::sleep(PAST_THE_HISTORY).await;
+    for node in &nodes[..in_the_first] {
+        stop(node);
+    }
+    nodes[in_the_first].restart_with(&[]);
+    nodes[in_the_first].wait_ready(&client).await;
+    let token = nodes[in_the_first].login(&client).await;
+    let want = write(&nodes[in_the_first], &token, 11..21).await;
+    tokio::time::sleep(PAST_THE_HISTORY).await;
+    // One after the other, each once those that are up are marked: two that start together read each
+    // other in the moment before either is marked, and may clear by that reading alone.
+    for i in 0..in_the_first {
+        nodes[i].restart_with(&[]);
+        for node in nodes[..=i].iter().chain([&nodes[in_the_first]]) {
+            eventually("PREMISE: the member is told that it lacks history, and marked", || {
+                let marked = node.log().contains("the catching-up marker was set");
+                async move { marked }
+            })
+            .await;
+        }
+    }
+    for node in &nodes {
+        node.wait_ready(&client).await;
+    }
+    let all: Vec<&Node> = nodes.iter().collect();
+    all_hold(&client, &all, &want, "every member to hold what both halves wrote").await;
+    for node in &nodes {
+        eventually("every member to clear its mark, since all are level", || node.cleared(&client))
+            .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "boots a real two-node cluster; run with --ignored"]
+async fn two_members_that_both_wrote_alone_do_not_stay_marked() {
+    two_halves_meet(1).await;
+}
+
+#[tokio::test]
+#[ignore = "boots a real three-node cluster; run with --ignored"]
+async fn two_halves_that_both_wrote_alone_do_not_stay_marked() {
+    two_halves_meet(2).await;
+}
+
+/// The newest member alone knows the later dates, acknowledged, and is away. Two members that were
+/// restored from backups wait, marked; then one comes back that was away for longer than the
+/// history is kept and does not know that yet. The restored ones hold all that it holds and may
+/// clear against it, and the old versions are expired. Once the newest member is back, every member
+/// holds what it acknowledged, and none stays marked.
+#[tokio::test]
+#[ignore = "boots a real four-node cluster; run with --ignored"]
+async fn what_the_newest_member_alone_was_told_outlives_members_that_clear_without_it() {
+    let client = reqwest::Client::new();
+    let ports = [ports::choose(), ports::choose(), ports::choose(), ports::choose()];
+    let mut nodes = Vec::new();
+    for (i, name) in ["behind", "restored-a", "restored-b", "newest"].into_iter().enumerate() {
+        let seeds: Vec<u16> = ports.into_iter().filter(|p| *p != ports[i]).collect();
+        let wait = "catch_up_wait_secs = 5";
+        nodes.push(Node::spawn_configured(name, ports[i], &seeds, SHORT_HISTORY, 1, wait));
+    }
+    let [mut behind, mut one, mut other, mut newest] =
+        nodes.try_into().ok().expect("the four nodes");
+    for node in [&behind, &one, &other, &newest] {
+        node.wait_ready(&client).await;
+        eventually("the member to clear its first marker", || node.cleared(&client)).await;
+    }
+    let due = std::time::Instant::now() + Duration::from_secs(40);
+    documents_that_expire(&client, &[&behind, &one, &other, &newest], 40).await;
+
+    // What the one that is away does not get, collected by the others.
+    stop(&behind);
+    let token = one.login(&client).await;
+    some_orders(&client, &one, &token, 10).await;
+    let other_token = other.login(&client).await;
+    eventually("the other to hold the orders", || async {
+        doc_v(&client, &other, &other_token, 10).await.is_some()
+    })
+    .await;
+    tokio::time::sleep(PAST_THE_HISTORY).await;
+    let mut backups = Vec::new();
+    for (node, token) in [(&one, &token), (&other, &other_token)] {
+        backups.push(backup_to_file(&client, node, token).await);
+        stop(node);
+    }
+    let want = extended_by(&client, &newest).await;
+    stop(&newest);
+    assert!(
+        std::time::Instant::now() < due,
+        "PREMISE: the newest member is down before the old dates pass"
+    );
+
+    // Nobody is there whom the guard of a restore could ask.
+    for (node, backup) in [&mut one, &mut other].into_iter().zip(&backups) {
+        restore_over_with(node, backup, &["--replace"]);
+        node.restart_with(&[]);
+    }
+    for node in [&one, &other] {
+        eventually("the restored member to serve as unknown", || node.unknown(&client)).await;
+    }
+    behind.restart_with(&[]);
+    behind.wait_ready(&client).await;
+    // They clear and expire, or they stay marked until the newest is back: both are right.
+    tokio::time::sleep(due.saturating_duration_since(std::time::Instant::now())).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+
+    newest.restart_with(&[]);
+    newest.wait_ready(&client).await;
+    let all = [&behind, &one, &other, &newest];
+    all_hold(&client, &all, &want, "every member to hold what the newest was told").await;
+    for node in all {
+        eventually("every member to clear its mark", || node.cleared(&client)).await;
+    }
+    all_hold(&client, &all, &want, "and to hold it still").await;
+}
+
+// ---------------------------------------------------------------------------
 // Client-visible topology
 // ---------------------------------------------------------------------------
 
