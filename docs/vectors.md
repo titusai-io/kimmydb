@@ -425,6 +425,10 @@ shows it. A `PUT` or a `DELETE` that would be lower than the set a member holds,
 document, is answered `503 document_not_here` (retry class `wait`) and changes nothing, and so is a `DELETE` through a
 member that holds no record of the document at all.
 
+**`PUT`s of one document at the same time** are all answered `200` where the document is there, and the set that was
+stored last stands, whole. So it is with a change of the document between them: the set is stored for the version that
+the member holds when it stores it.
+
 Requires `write` on the collection — this is derived data about a document you
 can already write, not an administrative act. The document must exist (there is
 no HLC to attach otherwise, so a missing one is `404`), and every vector must

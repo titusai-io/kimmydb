@@ -35220,3 +35220,21 @@ One run each. With one line for all streams, half of the events took up to 129 m
 **Costs.**
 - The turns are of the member and not of a user: whoever may watch can have all of them, for as long as the streams have something to read. Each batch goes to the end of the line, so the others come through, later.
 - **Open:** each event that is ready for a client that does not read is held as before, and with `full_document` its document too, in the text and in the buffers of the connection. That is what grows with the number of streams now: 100 of these over documents of 1 MB still end a member of 1 GB.
+
+---
+
+## ADR-328 — A put of vectors that another went past is made again under the writer
+
+**Status:** accepted, for 0.77.0. Follows [ADR-149](#adr-149--a-loop-of-writes-is-one-commit-a-scoped-write-for-callers-outside-storage), which has the vectors encoded before the writer is taken. Nothing changes in the store, the protocol or the order of sets.
+
+**The problem.** The vectors of a document are one set, ordered by the version of the document and then by an id from the clock. A put reads the document, makes the id and encodes the set, and only then takes the writer. When two puts of one document are at work at one time, the one that made its id first can be the second to get the writer. Its set is lower than the one held, and a lower set is refused with `503 document_not_here`, which is meant for vectors that came before their document. The document was there all the time. So it was too when the document had changed in between and vectors of the new version were stored. Of 800 puts by 16 clients 247 were refused, and in a bulk put one such document refused the batch.
+
+**Decision.** A put that is refused so is made again: it reads the document, takes a new id and encodes its vectors. It does that up to twice as it did the first time, and then once **while it holds the writer**. Nothing can go past it there, so there is no fifth time, and what is refused then is refused for the document. The answers are those that a client would get by sending the put again: `200` with the set stored after the other one, `404` where the document was deleted meanwhile, and `503 document_not_here` where the set held is of a version of the document that this member does not have. A bulk put makes all of its sets again, and stays one commit.
+
+A put that nothing goes past is as before, with its vectors encoded outside of the writer.
+
+**Rejected.** *To try again only without the writer*: each time another put can go past, and with enough of them the refusal comes back. *To hold the writer from the second time on*: such a put takes its id later than all that wait for the writer, so each of them is refused and does the same. 800 batches of 16 clients over the same 20 documents took 6.0 s so, and 2.1 s with 0.76.0, where four were refused. *To make the id under the writer for every put*: the id stands in each encoded chunk, so each put would encode its vectors while everybody else waits. *Another error, or a client that sends again on this one*: the member has all that it needs to store the set.
+
+**Tests.** `a_put_that_another_goes_past_is_stored_after_it` has another put, alone and with a change of the document, between the read of a put and its write, for one document and for a batch, with vectors of the client and in a collection that the server embeds, and one with others that go past every time. `a_put_whose_document_is_deleted_meanwhile_says_that_it_is_gone`. `a_put_and_a_delete_lower_than_the_set_held_are_refused_and_change_nothing` still holds the `503` where the document has not come.
+
+**Costs.** A put that was passed three times encodes its vectors while it holds the writer: those of one document, or of a whole batch. A put whose document has really not come is tried four times before it is refused. A batch keeps its vectors until it is stored, beside what is encoded of them.
