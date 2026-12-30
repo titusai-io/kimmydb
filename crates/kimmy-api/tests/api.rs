@@ -24004,7 +24004,7 @@ async fn an_upsert_that_names_its_id_is_inserted_as_any_insert_is() {
 
 /// A matched document's `_id` is judged by the result, on every route that writes a
 /// post-image: `update` (one document and `multi`), `find_and_modify`, with an operator
-/// update and with a pipeline update. They all end in `update::apply_matched`, whose
+/// update and with a pipeline update. They all end in `update::applied`, whose
 /// `settle_matched_id` is the one judge (q7s2r.out r0137-r0196).
 #[tokio::test]
 async fn a_matched_documents_id_is_judged_by_the_result_on_every_route() {

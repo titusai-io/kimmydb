@@ -417,9 +417,12 @@ impl Update {
         }
     }
 
-    /// What the update is applied to where `doc` must stay as it is: a copy of it. A replacement reads nothing of it but
-    /// the `_id`, and is given no more, so that the document is not in memory twice.
-    pub fn starts_from(&self, doc: &Document) -> Document {
+    /// What the operations are applied to where `doc` must stay as it is: a copy of it. A replacement reads nothing of it
+    /// but the `_id`, and is given no more, so that the document is not in memory twice.
+    ///
+    /// It can lack values of `doc`, so nothing but the operations may read it: not the filter, for one. That is why only
+    /// [`applied_at`] has it.
+    fn starts_from(&self, doc: &Document) -> Document {
         match self {
             Update::Replace(_) => {
                 doc.get(ID_FIELD).map(|id| (ID_FIELD.to_string(), id.clone())).into_iter().collect()
@@ -450,6 +453,12 @@ impl Update {
             }
             Update::Pipeline(_) => doc.clone(),
         }
+    }
+
+    /// Whether an operator update is given less than all of `doc`.
+    #[cfg(test)]
+    pub(crate) fn copies_less_than(&self, doc: &Document) -> bool {
+        matches!(self, Update::Operators(_)) && self.starts_from(doc) != *doc
     }
 
     /// The first path this update writes that is not confined to the matched
@@ -1015,11 +1024,40 @@ pub fn apply_matched(
     doc: &mut Document,
     now_ms: i64,
 ) -> Result<()> {
-    if !update.uses_matched_position() {
-        return apply(update, doc, now_ms);
-    }
-    let at = filter::position(filter, doc)?;
+    let at = position_of(update, Some(filter), doc)?;
     apply_to_at(update, doc, now_ms, Target::Existing, at.as_ref())
+}
+
+/// What `update` makes of `doc`, which `filter` matched and which stays as it is: what [`apply_matched`] makes of a copy
+/// of it. A long value that the update writes over is not copied.
+pub fn applied(update: &Update, filter: &Filter, doc: &Document, now_ms: i64) -> Result<Document> {
+    let at = position_of(update, Some(filter), doc)?;
+    applied_at(update, doc, now_ms, at.as_ref())
+}
+
+/// The position that `$` stands for in `doc`, the document as it is stored: the filter may look at a field that the
+/// update writes. `None` for an update without one.
+pub(crate) fn position_of(
+    update: &Update,
+    filter: Option<&Filter>,
+    doc: &Document,
+) -> Result<Option<ArrayPosition>> {
+    match filter {
+        Some(filter) if update.uses_matched_position() => filter::position(filter, doc),
+        _ => Ok(None),
+    }
+}
+
+/// [`applied`], with the position that `$` stands for.
+pub(crate) fn applied_at(
+    update: &Update,
+    doc: &Document,
+    now_ms: i64,
+    at: Option<&ArrayPosition>,
+) -> Result<Document> {
+    let mut next = update.starts_from(doc);
+    apply_to_at(update, &mut next, now_ms, Target::Existing, at)?;
+    Ok(next)
 }
 
 /// Apply an update to the document an upsert is about to insert.
@@ -1045,7 +1083,7 @@ fn apply_to(update: &Update, doc: &mut Document, now_ms: i64, target: Target) ->
 /// Every update of every document goes through here, and a document that matched
 /// leaves through [`settle_matched_id`]: the one place its `_id` is judged. The
 /// routes (`update`, `find_and_modify`, `multi`, a pipeline update) reach it by
-/// [`apply`] and [`apply_matched`] and have no other way to a post-image.
+/// [`applied`], as [`apply`] and [`apply_matched`] do, and have no other way to a post-image.
 pub(crate) fn apply_to_at(
     update: &Update,
     doc: &mut Document,

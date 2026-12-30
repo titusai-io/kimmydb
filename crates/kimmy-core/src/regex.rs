@@ -939,8 +939,11 @@ mod tests {
             });
         });
         // One that has grown does not.
-        let grows = of("(a|b)*a(a|b){10}$");
-        let text: String = (0..20_000_u32).map(|i| if i * i % 7 < 3 { 'a' } else { 'b' }).collect();
+        let grows = of("[ab]*a[ab]{10}[^ab]");
+        // Without a period, so that the search meets many states.
+        let drawn = |n: &u32| Some(n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223));
+        let draws = std::iter::successors(Some(1_u32), drawn).take(20_000);
+        let text: String = draws.map(|n| if n >> 31 == 0 { 'a' } else { 'b' }).collect();
         {
             let _scope = SearchScope::open();
             grows.is_match(&text).unwrap();

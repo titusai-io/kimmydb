@@ -1019,7 +1019,7 @@ impl Engine {
             admitted.admit(self, next)?;
         }
         // The last guard (ADR-111) for a store keyed by `_id`: whatever a spec answers, a
-        // post-image under another key is not written. `update::apply_matched` judges
+        // post-image under another key is not written. `update::applied` judges
         // the `_id` first and by the stricter rule; this is the one that keeps the key.
         if let Some(next) = next.as_ref() {
             let kept = next

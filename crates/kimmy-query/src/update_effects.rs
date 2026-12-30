@@ -50,9 +50,12 @@ use kimmy_core::merge_state::{Path, Value};
 use kimmy_core::{Error, Result};
 use std::collections::{HashMap, HashSet};
 
-use crate::filter::{self, Filter};
+use crate::filter::Filter;
 use crate::path;
-use crate::update::{OpKind, Operand, Operation, Target, Update, apply_to_at, has_positional};
+use crate::update::{
+    OpKind, Operand, Operation, Target, Update, applied_at, apply_to_at, has_positional,
+    position_of,
+};
 use crate::update_places::places_of;
 
 /// The plan of one update on an existing document.
@@ -85,23 +88,11 @@ pub fn apply_with_effects(
     now_ms: i64,
 ) -> Result<Plan> {
     let at = position_of(update, filter, doc)?;
-    let mut post_image = update.starts_from(doc);
-    apply_to_at(update, &mut post_image, now_ms, Target::Existing, at.as_ref())?;
+    let post_image = applied_at(update, doc, now_ms, at.as_ref())?;
     Ok(match effects_between(update, filter, doc, &post_image)? {
         Some(effects) => Plan::Effects { effects, post_image },
         None => Plan::Replace { post_image },
     })
-}
-
-fn position_of(
-    update: &Update,
-    filter: Option<&Filter>,
-    doc: &Document,
-) -> Result<Option<filter::ArrayPosition>> {
-    match filter {
-        Some(f) if update.uses_matched_position() => filter::position(f, doc),
-        _ => Ok(None),
-    }
 }
 
 /// The effects of `update` on `doc`, of which it has made `next`: [`apply_with_effects`] for a caller

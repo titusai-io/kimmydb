@@ -3299,11 +3299,10 @@ impl kimmy_storage::ModifySpec for Modify {
             return Ok(None);
         };
         let _writing = self.writing();
-        let mut next = update.starts_from(doc);
         // The engine reports this string as an `InvalidQuery`, so a refusal
         // that already is one gives its reason alone, rather than
         // `invalid query: invalid query: …`.
-        update::apply_matched(update, &self.filter, &mut next, self.now)
+        let next = update::applied(update, &self.filter, doc, self.now)
             .map_err(|e| Self::reported(&self.failures, e))?;
         let answered = match &self.answer {
             Some(ReturnedImage { projection, image: ReturnDocument::After }) => {
