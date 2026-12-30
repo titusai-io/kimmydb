@@ -571,12 +571,26 @@ streams together may take half as much memory as the bodies of requests, and tho
 ([ADR-330](decisions.md#adr-330--the-filters-that-are-kept-do-not-end-a-member)). With 1 GiB of memory that is 56 and 28 MiB, with 2 GiB 184 and 92 MiB, and with 4 GiB 400
 and 200 MiB. The startup log says both: `filter memory: the filters of all open change streams together may take .. bytes`. There is no setting.
 
-- **A filter that takes less than 16 KiB is not counted and never refused for this.** That is a list of some 100 numbers.
+- **A filter that takes less than 16 KiB is not counted and never refused for this.** That is a list of some 120 numbers.
+- **Count your streams before you upgrade from 0.76.0 or earlier, if there are hundreds with longer filters.** Those releases had no bound, so a member
+  may have more of them than fit now. A list takes about 130 bytes for each number in it, and more for a string:
+
+  | Numbers in the list of each filter | Each takes | Streams with 1 GiB | with 2 GiB | with 4 GiB |
+  |---:|---:|---:|---:|---:|
+  | up to 120 | under 16 KiB | no bound | no bound | no bound |
+  | 500 | 64 KiB | 896 | 2,944 | 6,400 |
+  | 5,000 | 640 KiB | 89 | 294 | 640 |
+
+  Where yours do not fit, spread them over the members, give the members more memory, or read all events and choose from them in the client.
+- **The amount is one for all who use the member.** One client that opens many streams with long filters can take all of it, and then nobody opens
+  another stream with a filter of 16 KiB or more there until some of those have closed. Smaller ones always open. To keep one user from it, give the
+  right to watch only to those who need it.
 - **A stream whose filter finds no room is refused at the handshake** with `503 timeout`, `retry: wait` and `Retry-After`. The
   room comes back when a stream ends, however it ends. Open it on another member, or with a smaller filter: a stream that filters
   by a long list of ids can read all events and choose from them itself.
 - **A webhook whose filter finds no room is not registered**, with the same answer. The other filters that count are those of the
-  whole cluster, since a registration reaches every member.
+  whole cluster, since a registration reaches every member. A change to a webhook that does not make its filter larger is never refused for this, so
+  where there are too many of an earlier release each can still be made smaller, changed in any other way, or removed.
 - **A registered webhook is never dropped for this.** A member that has more of them than it has room for keeps the filters that fit, reads
   each of the others from its registration when its events are due, and lets it go again. Those deliveries are slower, and none is skipped.
 - A filter that takes more than the whole share is refused with `413 payload_too_large`, because waiting would not help.

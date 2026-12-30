@@ -1365,6 +1365,52 @@ async fn the_filters_of_registered_webhooks_have_a_bound() {
     assert_eq!((refused.status, &refused.body["error"]), (413, &json!("payload_too_large")));
 }
 
+/// Where the registered webhooks have more than their bound, as after an upgrade, each may still be
+/// changed in any way that does not take more, and be removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_over_the_bound_can_be_made_smaller() {
+    let server = Server::start().await;
+    let root = server.root().await;
+    let (filter, bytes) = long_list(2_000);
+    // Not even one of them fits.
+    server.state.set_filter_memory(4 * (bytes / 2));
+    server.post("/v1/db/shop/collections", Some(&root), json!({ "name": "orders" })).await;
+    let hooks = "/v1/db/shop/coll/orders/webhooks";
+    let registry = |engine: &Engine| {
+        let (db, coll) =
+            (kimmy_api::webhooks::WEBHOOKS_DB, kimmy_api::webhooks::WEBHOOKS_COLLECTION);
+        engine.get_collection(db, coll).unwrap()
+    };
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let small = json!({ "url": "http://127.0.0.1:9/hook", "filter": { "n": 5 } });
+        let created = server.post(hooks, Some(&root), small).await;
+        assert_eq!(created.status, 200, "{:?}", created.body);
+        let id = created.body["id"].as_str().unwrap().to_string();
+        // As a release without the bound left it.
+        let (registry, key) = (registry(&server.engine), kimmy_core::DocId::String(id.clone()));
+        let mut record = server.engine.get(&registry, &key).unwrap().unwrap();
+        record.insert("filter", bson::serialize_to_document(&filter).unwrap());
+        server.engine.replace(&registry, &key, record, false).unwrap();
+        ids.push(format!("{hooks}/{id}"));
+    }
+    let change = |change: Value| server.patch(&ids[0], Some(&root), change);
+    let (more, _) = long_list(2_100);
+    assert_eq!(change(json!({ "filter": more })).await.status, 413);
+    assert_eq!(change(json!({ "url": "http://127.0.0.1:9/other" })).await.status, 200);
+    assert_eq!(change(json!({ "filter": filter })).await.status, 200, "it is the same");
+    let (less, _) = long_list(1_900);
+    assert_eq!(change(json!({ "filter": less })).await.status, 200);
+    assert_eq!(change(json!({ "filter": filter })).await.status, 413, "that is more again");
+    let (little, bytes) = long_list(400);
+    assert!(bytes > 16 * 1024, "it is counted");
+    assert_eq!(change(json!({ "filter": little })).await.status, 200);
+    let (more, _) = long_list(500);
+    assert_eq!(change(json!({ "filter": more })).await.status, 503, "the other has all");
+    assert_eq!(server.delete(&ids[1], Some(&root)).await.status, 200);
+    assert_eq!(change(json!({ "filter": more })).await.status, 200);
+}
+
 /// Webhooks whose filters take more than a member keeps, as a larger peer or an earlier release can
 /// have let in, are sent what their filters say, each its own.
 #[tokio::test(flavor = "multi_thread")]

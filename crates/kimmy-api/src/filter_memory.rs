@@ -101,8 +101,8 @@ impl FilterMemory {
             return Err(ApiError::memory_busy(format!(
                 "the filter of this webhook takes {bytes} bytes of memory, and those of the \
                  registered webhooks have {registered} of the {} there are for them on this node; \
-                 nothing was written. Register it when others have been removed, or with a smaller \
-                 filter",
+                 nothing was written. Send it again when others have been removed, or with a \
+                 smaller filter",
                 self.webhooks
             )));
         }

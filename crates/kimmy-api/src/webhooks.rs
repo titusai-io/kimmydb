@@ -644,28 +644,38 @@ pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Va
 }
 
 /// Refuse a filter of `bytes` for which the filters of the other registered subscriptions, those but
-/// `itself`, leave no room ([`crate::filter_memory`]). The guard is held until it has been committed.
+/// `itself`, leave no room ([`crate::filter_memory`]). One that takes no more than that of `itself`
+/// does now is never refused: a member can have more of them than fit, and it must be possible to
+/// make them smaller. The guard is held until it has been committed.
 fn room_for_filter<'a>(
     state: &'a SharedState,
     meta: &kimmy_storage::CollectionMeta,
     bytes: usize,
-    itself: Option<&str>,
+    itself: Option<&kimmy_core::DocId>,
 ) -> Result<Option<parking_lot::MutexGuard<'a, ()>>, ApiError> {
     if bytes < LIGHT_BYTES {
         return Ok(None);
     }
     let guard = state.webhook_filters_lock.lock();
+    let takes = |document: &Document| {
+        let raw = document.get_document("filter").ok();
+        let filter = raw.and_then(|raw| crate::event_filter::EventFilter::from_document(raw).ok());
+        filter.map_or(0, |filter| counted(filter.held_bytes()))
+    };
+    if let Some(id) = itself
+        && state.engine.get(meta, id)?.is_some_and(|document| bytes <= takes(&document))
+    {
+        return Ok(Some(guard));
+    }
+    let itself = itself.map(kimmy_core::DocId::to_bson);
     state.filter_memory().webhook_fits(bytes, || {
         let mut registered = 0usize;
         kimmy_storage::blocking(|| {
             state.engine.for_each_doc(meta, kimmy_storage::WalkScope::Request, |_id, document| {
-                let other = document.get_str("_id").ok() != itself;
                 // One after the other, so that they are not in memory together.
-                let filter = document.get_document("filter").ok().filter(|_| other);
-                let filter = filter
-                    .and_then(|raw| crate::event_filter::EventFilter::from_document(raw).ok());
-                registered = registered
-                    .saturating_add(filter.map_or(0, |filter| counted(filter.held_bytes())));
+                if document.get("_id") != itself.as_ref() {
+                    registered = registered.saturating_add(takes(&document));
+                }
                 Ok(true)
             })
         })?;
@@ -845,7 +855,7 @@ pub async fn update(
         crate::semantic::check_webhook_cap_locked(state, db, coll)?;
     }
 
-    let _filters_guard = room_for_filter(state, &meta, filter_bytes, Some(id))?;
+    let _filters_guard = room_for_filter(state, &meta, filter_bytes, Some(&key))?;
 
     enum PatchOutcome {
         NotFound,
