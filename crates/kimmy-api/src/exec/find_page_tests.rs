@@ -742,4 +742,25 @@ async fn a_read_waits_while_its_connection_has_too_much_that_is_not_sent() {
     assert!(!unsent.has_room(client(3)) && unsent.has_room(client(4)));
     drop(alone);
     assert!(unsent.has_room(client(3)));
+
+    // Of documents that wait for room no more are made than have it, by their own length: here one at a time.
+    let large = json!({ "_id": "large", "s": "x".repeat(3 * MIB) }).to_string();
+    let large_doc = doc! { "_id": "large", "s": "x".repeat(3 * MIB) };
+    let meta = state.engine.get_collection("app", "orders").unwrap();
+    state.engine.insert(&meta, large_doc).unwrap();
+    let unread: Vec<_> = [get("large", 11).await, get("large", 12).await].into();
+    let mut waits: Vec<_> = (13..19).map(|port| tokio::spawn(get("large", port))).collect();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(waits.iter().all(|read| !read.is_finished()), "all of the room is taken");
+    drop(unread);
+    while !waits.is_empty() {
+        let (answer, _, left) = tokio::time::timeout(soon, futures::future::select_all(waits))
+            .await
+            .expect("their turn");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let made = 1 + left.iter().filter(|read| read.is_finished()).count();
+        assert!(made <= 2, "{made} documents of 3 MiB in a room of 4 MiB");
+        assert_eq!(text(answer.unwrap()).await, large.as_bytes());
+        waits = left;
+    }
 }
