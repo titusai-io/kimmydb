@@ -2489,10 +2489,12 @@ impl CatchUp {
         } else {
             None
         };
-        // And its rule for members that are level. Nothing without one.
+        // And its rules for members that are level. Nothing without one.
         #[cfg(test)]
-        let rule =
-            rule.or(crate::marks_model::level_clears(tick, &window).then_some(("level", "level")));
+        let rule = rule.or_else(|| {
+            crate::marks_model::level_clears(&marker, &state.reached, tick, &window)
+                .then_some(("level", "level"))
+        });
         // No rule is applied in a tick during which new evidence arrived (ADR-202):
         // what the tick read may be older than the mark, so neither the clear nor the
         // latch stands on it. The next tick judges what it reads itself.

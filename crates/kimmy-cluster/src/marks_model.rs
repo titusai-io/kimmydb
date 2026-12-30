@@ -29,7 +29,27 @@ use crate::facts::{CatchUpReason, Facts};
 use crate::health::DEFAULT_FANOUT;
 use crate::membership::Members;
 
-const WAIT: Duration = Duration::from_secs(120);
+/// A number that a run by hand sets in the environment: what a row does not say, and rules that are broken on purpose, so
+/// that it shows whether the counts notice it.
+fn knob(name: &'static str, or: u64) -> u64 {
+    thread_local! {
+        static READ: std::cell::RefCell<BTreeMap<&'static str, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+    }
+    READ.with_borrow_mut(|read| {
+        *read
+            .entry(name)
+            .or_insert_with(|| std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(or))
+    })
+}
+fn wait() -> Duration {
+    Duration::from_secs(knob("WAIT_S", 120))
+}
+fn fanout() -> usize {
+    knob("FANOUT", DEFAULT_FANOUT as u64) as usize
+}
+fn absent() -> Duration {
+    Duration::from_secs(knob("ABSENT_S", 600))
+}
 const SYNC: Duration = Duration::from_secs(5);
 const M: usize = 6;
 /// Origins: the writes of each member, and the expiries it makes during a schedule. These have an origin of their own, as all
@@ -70,26 +90,105 @@ enum Expiry {
     BeatsSeen,
 }
 
-/// How long a member that is known must be neither listed nor reached before (e) leaves it out: as long as ADR-212 waits.
-const ABSENT: Duration = Duration::from_secs(600);
+/// Whether members that are level clear against each other, marked or not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Level {
+    No,
+    /// (e): one that has been absent for [`absent`] is left out.
+    ButTheAbsent,
+    /// (f): see [`all_are_level`].
+    Known,
+}
 
 thread_local! {
     static RULE: Cell<Rule> = const { Cell::new(Rule::Now) };
     static EXPIRY: Cell<Expiry> = const { Cell::new(Expiry::AtOnce) };
-    /// (e): members that are level clear against each other, marked or not.
-    static LEVEL: Cell<bool> = const { Cell::new(false) };
+    static LEVEL: Cell<Level> = const { Cell::new(Level::No) };
+    static FOR_F: std::cell::RefCell<ForF> = std::cell::RefCell::default();
     /// Whether the member that is judged now has reached every member it knows of that is not absent.
     static ASKED_ALL: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Asked by [`CatchUp::evaluate`] where no rule of its own clears the mark: under (e), a member that nobody it reached
-/// within the wait is ahead of, marked or not, and that has reached everybody it knows of but those that are absent.
-pub(crate) fn level_clears(tick: &Tick<'_>, window: &[&Reached]) -> bool {
-    LEVEL.get()
-        && ASKED_ALL.get()
+/// Asked by [`CatchUp::evaluate`] where no rule of its own clears the mark.
+pub(crate) fn level_clears(
+    marker: &Marker,
+    reached: &BTreeMap<NodeId, (Instant, Reached)>,
+    tick: &Tick<'_>,
+    window: &[&Reached],
+) -> bool {
+    match LEVEL.get() {
+        Level::No => false,
+        // A member that nobody it reached within the wait is ahead of, marked or not, and that has reached everybody it
+        // knows of but those that are absent.
+        Level::ButTheAbsent => {
+            let is_mark = |reason| matches!(reason, None | Some(CatchUpReason::Snapshot));
+            let only_marks = is_mark(Some(marker.reason))
+                && window
+                    .iter()
+                    .all(|p| is_mark(p.facts.as_deref().and_then(|f| f.catching_up_reason)));
+            (knob("MARKS_ONLY", 0) == 0 || only_marks)
+                && (ASKED_ALL.get() || knob("NOT_ASKED", 0) == 1)
+                && !tick.reached.is_empty()
+                && !tick.snapshot_pending
+                && (knob("NO_COVER", 0) == 1
+                    || window.iter().all(|peer| tick.mine_witnessed.covers(&peer.servable)))
+        }
+        Level::Known => FOR_F.with_borrow(|f| all_are_level(marker, reached, tick, f)),
+    }
+}
+
+/// What (f) needs beside the tick.
+#[derive(Default)]
+pub(crate) struct ForF {
+    /// The longer of the wait and what the rotation takes for a full turn.
+    pub(crate) within: Duration,
+    /// Those that count no more: neither listed nor reached for longer than the retention, and no newer write of theirs known.
+    pub(crate) gone: BTreeSet<NodeId>,
+}
+
+/// (f): a member marked `snapshot` that is level with every member it knows of. Each of them it has reached within the
+/// time, none is ahead of the other, and none says that it was restored or begins empty: those are for the operator, or for
+/// the mutual clear.
+pub(crate) fn all_are_level(
+    marker: &Marker,
+    reached: &BTreeMap<NodeId, (Instant, Reached)>,
+    tick: &Tick<'_>,
+    f: &ForF,
+) -> bool {
+    let any_reason = knob("ANY_REASON", 0) == 1;
+    let any_cover = knob("NO_COVER", 0) == 1;
+    let named = |vector: &VersionVector| -> Vec<NodeId> {
+        vector.iter().map(|(origin, _)| origin.node).collect()
+    };
+    let mut known: BTreeSet<NodeId> = marker.seen.clone();
+    known.extend(tick.live.into_iter().flatten());
+    known.extend(named(tick.mine_witnessed));
+    for (_, peer) in reached.values() {
+        known.extend(named(&peer.servable).into_iter().chain(named(&peer.witnessed)));
+    }
+    known.remove(&tick.me);
+    let counting: Vec<&NodeId> = known.iter().filter(|id| !f.gone.contains(id)).collect();
+    let is_level = |id: &NodeId| {
+        let last = reached
+            .get(id)
+            .filter(|(at, _)| tick.now.saturating_duration_since(*at) <= f.within)
+            .map(|(_, peer)| peer);
+        let Some(peer) = last else { return knob("NOT_ASKED", 0) == 1 };
+        let reason = peer.facts.as_deref().and_then(|facts| facts.catching_up_reason);
+        let is_theirs = matches!(reason, None | Some(CatchUpReason::Snapshot));
+        let covered = tick.mine_witnessed.covers(&peer.servable)
+            && (knob("ONE_WAY", 0) == 1 || peer.witnessed.covers(tick.mine_servable));
+        tick.live.is_none_or(|live| live.contains(id))
+            && (is_theirs || any_reason)
+            && (covered || any_cover)
+    };
+    (marker.reason == CatchUpReason::Snapshot || any_reason)
+        && !marker.overflowed
         && !tick.reached.is_empty()
         && !tick.snapshot_pending
-        && window.iter().all(|peer| tick.mine_witnessed.covers(&peer.servable))
+        && tick.expected_members.is_none_or(|expected| counting.len() + 1 >= expected)
+        && !counting.is_empty()
+        && counting.into_iter().all(is_level)
 }
 
 // -- the order -----------------------------------------------------------------------------------------------------------
@@ -155,7 +254,7 @@ pub(crate) fn told_judges(
         && tick.expected_members.is_none_or(|expected| known.len() + 1 >= expected)
         && known.iter().all(|id| {
             tick.live.is_none_or(|live| live.contains(id))
-                && reached.get(id).is_some_and(|(at, _)| tick.now.duration_since(*at) <= WAIT)
+                && reached.get(id).is_some_and(|(at, _)| tick.now.duration_since(*at) <= wait())
         })
 }
 
@@ -290,6 +389,10 @@ struct Member {
     told: BTreeMap<usize, Instant>,
     tick: u64,
     tick_started: Instant,
+    /// How long the last ticks took.
+    ticks: VecDeque<Duration>,
+    /// When it was last seen to get a mark.
+    marked_at: Option<Instant>,
     cursor: usize,
     queue: VecDeque<usize>,
     set_aside: Vec<usize>,
@@ -329,7 +432,7 @@ impl Member {
     /// It was told that it lacks history and has not begun to take it. One that is not told again within the wait goes on
     /// without: the peer is gone.
     fn is_told(&self, now: Instant) -> bool {
-        self.told.values().any(|at| now.duration_since(*at) < WAIT)
+        self.told.values().any(|at| now.duration_since(*at) < wait())
     }
     fn works(&self, now: Instant) -> bool {
         self.up() && !self.is_set() && (RULE.get() == Rule::Now || !self.is_told(now))
@@ -421,6 +524,16 @@ struct Out {
     /// older one than they were given: it was away for longer than retention, and the others have collected the tombstone.
     apart: usize,
     apart_old: usize,
+    /// Clears of a member that is level with all it reached and behind another, by [`World::ahead_of`].
+    ahead: BTreeMap<&'static str, usize>,
+    /// Marked for good while all members there ever were are back.
+    stuck_all_back: bool,
+    unmarked_behind_ms: u128,
+    all_marked_ms: u128,
+    level_early: usize,
+    level_early_behind: usize,
+    served_behind_unsaid_ms: u128,
+    lost_given: usize,
     bad: Vec<String>,
     trace: Vec<String>,
 }
@@ -454,7 +567,8 @@ impl World {
         self.wrote[o][k as usize - 1]
     }
     fn linked(&self, a: usize, b: usize) -> bool {
-        self.m[a].up() && self.m[b].up() && !self.cut.contains(&(a.min(b), a.max(b)))
+        let lasting = knob("RING", 0) == 1 && a.abs_diff(b) == 2 && self.m.len() == 4;
+        self.m[a].up() && self.m[b].up() && !lasting && !self.cut.contains(&(a.min(b), a.max(b)))
     }
     fn component(&self, i: usize) -> BTreeSet<usize> {
         let mut seen = BTreeSet::from([i]);
@@ -615,6 +729,10 @@ impl World {
         me.there.extend(listed.iter().map(|p| (*p, now)));
         me.listed = listed;
         me.tick += 1;
+        me.ticks.push_back(now.duration_since(me.tick_started));
+        if me.ticks.len() > 16 {
+            me.ticks.pop_front();
+        }
         me.tick_started = now;
         let c = me.c.as_ref().unwrap();
         c.first_tick(now);
@@ -624,11 +742,11 @@ impl World {
         // Those carried over from the last tick first, and then the rotation.
         let mut chosen: Vec<usize> =
             std::mem::take(&mut me.carried).into_iter().filter(|p| me.listed.contains(p)).collect();
-        chosen.truncate(DEFAULT_FANOUT);
+        chosen.truncate(fanout());
         me.tried.extend(chosen.iter().copied());
         let rest = self.extras(i);
         let me = &mut self.m[i];
-        let take = (DEFAULT_FANOUT - chosen.len()).min(rest.len());
+        let take = (fanout() - chosen.len()).min(rest.len());
         chosen.extend((0..take).map(|k| rest[(me.cursor + k) % rest.len()]));
         me.cursor = me.cursor.wrapping_add(take);
         me.tried.extend(chosen.iter().copied());
@@ -812,6 +930,30 @@ impl World {
         }
     }
 
+    /// What `i` could know of those that hold more than it does. The first of these is a wrong clear.
+    fn ahead_of(&self, i: usize, known: &BTreeSet<usize>) -> &'static str {
+        const CLASSES: [&str; 4] = [
+            "KNOWN, and not reached or ahead",
+            "wrote since it was reached",
+            "not seen for longer than the retention",
+            "never heard of",
+        ];
+        let mine = &self.m[i];
+        let within = FOR_F.with_borrow(|f| f.within).max(wait());
+        let class = |p: usize| match mine.last.get(&p) {
+            Some((at, said))
+                if self.now.duration_since(*at) <= within && covers(&mine.level, &said.theirs) =>
+            {
+                1
+            }
+            _ if !known.contains(&p) && !mine.there.contains_key(&p) => 3,
+            _ if self.is_gone_for(i, p) => 2,
+            _ => 0,
+        };
+        let ahead = |p: &usize| *p != i && !covers(&mine.level, &self.m[*p].level);
+        CLASSES[(0..self.m.len()).filter(ahead).map(class).min().unwrap_or(0)]
+    }
+
     /// Whom `i` knows of: whom its marker has seen, and the origins of its vector.
     fn knows(&self, i: usize) -> Vec<usize> {
         let m = &self.m[i];
@@ -825,21 +967,63 @@ impl World {
         let m = &self.m[i];
         let within = |at: Instant, wait| self.now.duration_since(at) <= wait;
         self.knows(i).iter().all(|p| {
-            m.last.get(p).is_some_and(|(at, _)| within(*at, WAIT))
-                || !within(m.there.get(p).map_or(m.started, |at| *at), ABSENT)
+            m.last.get(p).is_some_and(|(at, _)| within(*at, wait()))
+                || !within(m.there.get(p).map_or(m.started, |at| *at), absent())
         })
+    }
+
+    /// What `i` knows beside its tick, for (f).
+    fn for_f(&self, i: usize) -> ForF {
+        let m = &self.m[i];
+        let turn = m.listed.len().div_ceil(fanout()) as u32 + 1;
+        let tick = m.ticks.iter().max().copied().unwrap_or(SYNC).max(SYNC);
+        let gone = (0..M).filter(|p| *p != i && self.is_gone_for(i, *p)).map(node).collect();
+        ForF { within: wait().max(turn * tick), gone }
+    }
+
+    /// Whether `p` counts no more for `i`: `i` has neither seen nor reached it for the retention, and knows of no write of it
+    /// that is not older.
+    fn is_gone_for(&self, i: usize, p: usize) -> bool {
+        // With DAY=1 the retention is a day, as it is by default: only the one that was replaced long ago is gone.
+        let was_replaced = self.cfg.replaced && p == M - 1;
+        if self.cfg.ret_ms == 0 || knob("DAY", 0) == 1 && !was_replaced {
+            return false;
+        }
+        let (m, since) = (&self.m[i], self.ms() - self.cfg.ret_ms);
+        let vectors = m.last.values().map(|(_, said)| &said.theirs).chain([&m.level]);
+        let newest = vectors
+            .flat_map(|v| [p, M + p].map(|o| (v[o] > 0).then(|| self.at(o, v[o]))))
+            .flatten()
+            .max();
+        let is_old =
+            |at: Instant| (at.saturating_duration_since(self.t0).as_millis() as i64) < since;
+        newest.is_none_or(|at| at < since)
+            && m.there.get(&p).is_none_or(|at| is_old(*at))
+            && (newest.is_some() || m.marked_at.is_none_or(is_old))
     }
 
     fn judge(&mut self, i: usize, since: MarksSeen) {
         let now = self.now;
-        ASKED_ALL.set(LEVEL.get() && self.has_asked_all(i));
+        ASKED_ALL.set(LEVEL.get() == Level::ButTheAbsent && self.has_asked_all(i));
+        let is_set = self.m[i].is_set();
+        self.m[i].marked_at = is_set.then(|| self.m[i].marked_at.unwrap_or(now));
+        if LEVEL.get() == Level::Known {
+            FOR_F.set(self.for_f(i));
+        }
+        let known: BTreeSet<usize> =
+            self.knows(i)
+                .into_iter()
+                .chain(self.m[i].last.values().flat_map(|(_, said)| {
+                    (0..M).filter(|p| said.theirs[*p] + said.theirs[M + p] > 0)
+                }))
+                .collect();
         let me = &self.m[i];
         let c = Arc::clone(me.c.as_ref().unwrap());
         let live: BTreeSet<NodeId> = me.members.node_ids();
         let mine = vv(&me.level);
         let held: Vec<(&usize, &Pull)> =
             me.pulls.iter().filter(|(p, _)| me.listed.contains(p)).collect();
-        let is_moving = |pull: &Pull| now.duration_since(pull.moved) <= WAIT;
+        let is_moving = |pull: &Pull| now.duration_since(pull.moved) <= wait();
         let stalled: Vec<StalledPull> = held
             .iter()
             .filter(|(_, pull)| !is_moving(pull))
@@ -875,7 +1059,7 @@ impl World {
         let judges: Vec<&Said> = me
             .last
             .values()
-            .filter(|(at, said)| now.duration_since(*at) <= WAIT && !said.facts.catching_up)
+            .filter(|(at, said)| now.duration_since(*at) <= wait() && !said.facts.catching_up)
             .map(|(_, said)| said)
             .collect();
         // Why each of them is no judge to stand on, if so: it knew itself that it lacks history; it was cleared against
@@ -906,6 +1090,15 @@ impl World {
         let behind = self.is_behind(&me.level);
         *self.out.clears.entry(why).or_default() += 1;
         *self.out.behind.entry(why).or_default() += usize::from(behind);
+        if why == "level" && self.now.duration_since(self.m[i].started) < wait() {
+            self.out.level_early += 1;
+            self.out.level_early_behind += usize::from(behind);
+        }
+        if why == "level" && behind {
+            let class = self.ahead_of(i, &known);
+            *self.out.ahead.entry(class).or_default() += 1;
+            self.say(|_| format!("{i} clears by {rule} behind one: {class}"));
+        }
         self.m[i].cleared = Some(Clear { why });
         self.say(|_| format!("{i} clears by {rule}: {why}, behind some member: {behind}"));
     }
@@ -1013,6 +1206,7 @@ impl World {
             let is_apart = present.iter().any(|i| shows(*i) != shows(present[0]));
             let there = present.iter().fold(None, |all, i| merged(all, word(*i)));
             let given = |v: &&Version| present.iter().any(|i| self.m[*i].level[v.o] >= v.k);
+            let last = self.docs[doc].iter().filter(given).max_by_key(|v| v.stamp()).copied();
             let stands = self.docs[doc]
                 .iter()
                 .filter(given)
@@ -1025,6 +1219,9 @@ impl World {
                     let words: Vec<_> = w.m.iter().map(|m| m.words[doc]).collect();
                     format!("APART (stands: {stands}): {doc}, newest {newest:?}: {words:?}")
                 });
+            }
+            if last.is_some_and(|v| v.expires > at && there != Some(Word::Version(v))) {
+                self.out.lost_given += 1;
             }
             let word = |i: usize| self.m[i].words[doc];
             if newest.expires <= at {
@@ -1055,7 +1252,7 @@ impl World {
         let now = self.now;
         let (level, expiry) = (self.m[i].level[i], self.expiry);
         let m = &mut self.m[i];
-        let c = CatchUp::open(m.dir.path(), WAIT);
+        let c = CatchUp::open(m.dir.path(), wait());
         if std::mem::take(&mut m.fresh) {
             c.note_store_created_this_run();
             c.arm_replay_at(Hlc::ZERO, None, now).unwrap();
@@ -1065,6 +1262,8 @@ impl World {
         }
         m.c = Some(c);
         m.started = now;
+        m.tick_started = now;
+        m.ticks.clear();
         m.starts_at = None;
         m.tick_at = now + ms(m.r.pick(500) as u64);
         m.gc_at = now + Duration::from_secs(15);
@@ -1114,6 +1313,8 @@ impl World {
             told: BTreeMap::new(),
             tick: 0,
             tick_started: self.now,
+            ticks: VecDeque::new(),
+            marked_at: None,
             cursor: 0,
             queue: VecDeque::new(),
             set_aside: Vec::new(),
@@ -1228,10 +1429,9 @@ impl World {
     fn has_reached_all(&self, i: usize) -> bool {
         let m = &self.m[i];
         m.c.as_ref().is_some_and(|c| c.marker().is_some())
-            && self
-                .knows(i)
-                .iter()
-                .all(|p| m.last.get(p).is_some_and(|(at, _)| self.now.duration_since(*at) <= WAIT))
+            && self.knows(i).iter().all(|p| {
+                m.last.get(p).is_some_and(|(at, _)| self.now.duration_since(*at) <= wait())
+            })
     }
 
     fn done(&self) -> bool {
@@ -1338,8 +1538,12 @@ fn run(seed: u64, cfg: Cfg, traced: bool) -> Out {
     let mut stuck_since: Option<Instant> = None;
     let away_ms = if cfg.away_ms == u64::MAX { 0 } else { cfg.away_ms };
     let last_event = cfg.faults_ms.max(away_ms).max(cfg.halves_ms).max(cfg.late_ms as u64);
+    // With BUSY_S the clients go on writing for so long after all else is over.
+    let busy_from = last_event;
+    let last_event = last_event + 1_000 * knob("BUSY_S", 0);
     let limit = t0 + ms(last_event) + Duration::from_secs(4_000);
     let (mut halved, mut quiet) = (false, false);
+    let mut bounced = [0i64; M];
     while w.now < limit {
         let was = w.now;
         w.now += ms(1 + w.r.pick(cfg.step_ms) as u64);
@@ -1378,8 +1582,10 @@ fn run(seed: u64, cfg: Cfg, traced: bool) -> Out {
                 }
             }
         }
-        if faults || w.ms() < cfg.halves_ms as i64 {
-            let (writes, i, doc) = (w.r.chance(cfg.writes), w.r.pick(w.m.len()), w.r.pick(DOCS));
+        let busy = w.ms() >= busy_from as i64 && w.ms() < last_event as i64;
+        if faults || w.ms() < cfg.halves_ms as i64 || busy {
+            let often = if busy { 50 } else { cfg.writes };
+            let (writes, i, doc) = (w.r.chance(often), w.r.pick(w.m.len()), w.r.pick(DOCS));
             let is_large = w.r.chance(cfg.large / 3);
             if writes {
                 w.write(i, doc, is_large);
@@ -1408,6 +1614,17 @@ fn run(seed: u64, cfg: Cfg, traced: bool) -> Out {
                 roll_at = now + Duration::from_secs(20);
             }
         }
+        let bounce = knob("BOUNCE_S", 0) as i64 * 1000;
+        if bounce > 0 {
+            for i in 0..w.m.len() {
+                let turn = (w.ms() - 20_000 * i as i64) / bounce;
+                if w.m[i].up() && turn > bounced[i] {
+                    bounced[i] = turn;
+                    w.stop(i);
+                    w.m[i].starts_at = Some(now + Duration::from_secs(2));
+                }
+            }
+        }
         if !killed_last {
             let free: Vec<usize> = (0..w.m.len()).filter(|i| !w.m[*i].is_set()).collect();
             if let [last] = free[..]
@@ -1422,12 +1639,24 @@ fn run(seed: u64, cfg: Cfg, traced: bool) -> Out {
         w.step(i, faults);
 
         let is_all = w.there().all(Member::is_set);
+        if is_all {
+            w.out.all_marked_ms += now.duration_since(was).as_millis();
+        }
         if is_all && !w.out.all_marked {
             w.out.all_marked = true;
             w.say(|_| "EVERY MEMBER IS MARKED".into());
         }
         if w.m.iter().all(|m| m.c.as_ref().is_none_or(|c| c.gated(now))) {
             w.out.silent_ms += now.duration_since(was).as_millis();
+        }
+        for i in 0..w.m.len() {
+            let m = &w.m[i];
+            if m.up() && !m.is_set() && w.is_behind(&m.level) {
+                w.out.unmarked_behind_ms += now.duration_since(was).as_millis();
+                if m.cleared.is_some_and(|c| c.why == "level") {
+                    w.out.served_behind_unsaid_ms += now.duration_since(was).as_millis();
+                }
+            }
         }
         let ready = !faults
             && !halved
@@ -1452,6 +1681,7 @@ fn run(seed: u64, cfg: Cfg, traced: bool) -> Out {
         let levels: Vec<V> = w.there().map(|m| m.level).collect();
         if w.there().all(Member::is_set) {
             w.out.stuck = true;
+            w.out.stuck_all_back = !cfg.replaced && w.m.iter().all(|m| !m.gone);
             w.out.stuck_level = levels.iter().all(|level| *level == levels[0]);
             w.out.stuck_knows_all = (0..w.m.len()).any(|i| w.has_reached_all(i));
             let mut reasons: Vec<&str> = w
@@ -1484,12 +1714,17 @@ fn sweep(case: &str, row: &str, base: impl Fn(u64) -> Cfg) {
         "b" => (Rule::Strict, Expiry::AtOnce),
         "c" => (Rule::WhileAway, Expiry::AtOnce),
         "o" => (Rule::Now, Expiry::BeatsOlder),
-        "d" | "e" => (Rule::Now, Expiry::BeatsSeen),
+        "s" | "fs" => (Rule::Now, Expiry::BeatsOlder),
+        "d" | "e" | "f" => (Rule::Now, Expiry::BeatsSeen),
         other => panic!("no rule {other}"),
     };
     RULE.set(rule);
     EXPIRY.set(expiry);
-    LEVEL.set(which == "e");
+    LEVEL.set(match &*which {
+        "e" | "s" => Level::ButTheAbsent,
+        "f" | "fs" => Level::Known,
+        _ => Level::No,
+    });
     if env("ROW").is_some_and(|only| only != row) {
         return;
     }
@@ -1575,6 +1810,38 @@ fn sweep(case: &str, row: &str, base: impl Fn(u64) -> Cfg) {
             outs.iter().map(|(_, out)| out.apart_old).sum::<usize>(),
         );
     }
+    let sum = |of: &dyn Fn(&Out) -> u128| outs.iter().map(|(_, out)| of(out)).sum::<u128>();
+    let mut ahead = BTreeMap::<&str, usize>::new();
+    for (_, out) in &outs {
+        out.ahead.iter().for_each(|(class, n)| *ahead.entry(class).or_default() += n);
+    }
+    println!(
+        "   for good, all are back {}, one is away or gone {}",
+        count_seeds(&outs, |out| out.stuck && out.stuck_all_back).len(),
+        count_seeds(&outs, |out| out.stuck && !out.stuck_all_back).len(),
+    );
+    println!("   level clears of a member behind one that it {ahead:?}");
+    println!(
+        "   newest that a member there was given, lost: schedules {}, documents {}; unmarked and behind: member seconds {}, \
+         after a level clear {}, schedules {}",
+        count_seeds(&outs, |out| out.lost_given > 0).len(),
+        sum(&|out| out.lost_given as u128),
+        sum(&|out| out.unmarked_behind_ms) / 1000,
+        sum(&|out| out.served_behind_unsaid_ms) / 1000,
+        count_seeds(&outs, |out| out.served_behind_unsaid_ms > 0).len(),
+    );
+    let mut marked: Vec<u128> = outs.iter().map(|(_, out)| out.all_marked_ms / 1000).collect();
+    marked.sort_unstable();
+    println!(
+        "   every member marked at once, seconds: p50 {} p90 {} p99 {} max {}; level clears within the wait of a start {}, of \
+         them behind {}",
+        marked[marked.len() / 2],
+        marked[(marked.len() - 1) * 9 / 10],
+        marked[(marked.len() - 1) * 99 / 100],
+        marked[marked.len() - 1],
+        sum(&|out| out.level_early as u128),
+        sum(&|out| out.level_early_behind as u128),
+    );
     println!("   seeds lost {lost:?}");
     println!("   seeds for good {stuck:?}");
     if !bad.is_empty() {
