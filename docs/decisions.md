@@ -35120,7 +35120,7 @@ What this member can *serve* is another vector, the highest stamp it holds of ea
 
 **Bounds.** New writes of the peer are there after the round that is under way and the next one: a window of the replay is 1,024 entries or 16 MiB, and the pages of a snapshot end after one interval. The replay takes up to twice the rounds under a load that fills each pull. A member that has really stopped is found a minute after it stopped and not after 15 s, at the default interval.
 
-The pull and the window behind it share the 30 s that a round gives its peer. On a link so slow that both do not fit, they take turns: a window that would take longer than what the pull has left of that time, by what the last one took, is not asked for, and has the next round to itself. So has one that failed behind a pull, for the next round and no more.
+The pull and the window behind it share the 30 s that a round gives its peer. On a link so slow that both do not fit, they take turns: a window that would take longer than what the pull has left of that time, by what the last one took, is not asked for, and has the next round to itself. So has one that failed behind a pull, for the next round and no more. A pull that was set aside is asked again before either, and the snapshot it may end in is at most one tick late, as without a repair.
 
 A fetch that goes before the replay does not keep it from its end either. It is planned by a pull that stopped, and the round of that pull has a window of the replay. A fetch that fails every time is given up after three rounds, so the replay has one round in four at the worst.
 

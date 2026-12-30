@@ -4331,7 +4331,8 @@ where
     match repair {
         Some(repair) if stalls.goes_beside_the_pull(their_node) => {
             if stalls.window_has_the_round(their_node, clock) {
-                return repair_window(engine, stream, &opened, repair, true, probe, stalls, clock)
+                // Without the check: nothing was pulled, so what the peer has and this member has not may only be new.
+                return repair_window(engine, stream, &opened, repair, false, probe, stalls, clock)
                     .await;
             }
             pull_then_repair(engine, stream, &opened, repair, probe, stalls, clock).await
@@ -4385,7 +4386,8 @@ struct Step {
 /// stopped, at a collection this member has no record of or an entry it cannot take yet, and behind one that was set
 /// aside (ADR-224). Behind one that failed, or left no time or no connection for a window, it cannot, and then the next
 /// round is the window's alone: a pull that fails every time would otherwise be the end of the repair as well. The one
-/// answer it waits for is the peer's whole state, which brings the collection.
+/// answer it waits for is the peer's whole state, which brings the collection, and so it does for the second ask of a pull
+/// that was set aside, which brings that state if it is refused too.
 #[allow(clippy::too_many_arguments)]
 async fn pull_then_repair<S>(
     engine: &Engine,
@@ -4459,8 +4461,8 @@ where
     let set_aside = pulled.horizon_deferred;
     let check = pulled.exhausted && pulled.divergent.is_none();
     // One that runs out of the round's time behind the pull has the next round to itself. No more than the next: where it
-    // fails there too, the pull has the round after. Nor where the pull is still owed its second ask.
-    stalls.owe_a_window(node, !set_aside);
+    // fails there too, the pull has the round after.
+    stalls.owe_a_window(node, true);
     let repaired =
         repair_window(engine, stream, opened, repair, check, probe, stalls, clock).await?;
     let (exhausted, truncated) = (pulled.exhausted, pulled.truncated);
@@ -4892,8 +4894,10 @@ where
     }
 
     // Answered with a window (or with nothing to give because this member is
-    // level): whatever was set aside for this peer is settled (ADR-224).
-    if !matches!(answer, Message::BeyondHorizon {}) {
+    // level): whatever was set aside for this peer is settled (ADR-224). Not by
+    // a window of a replay, which asks from another place than the pull does and
+    // says nothing of how that is answered.
+    if repair.is_none() && !matches!(answer, Message::BeyondHorizon {}) {
         stalls.horizon_resolved(their_node);
     }
 
@@ -7268,9 +7272,7 @@ impl PeerStalls {
         // new one, set aside again if there is someone to ask first. Without the
         // expiry a failed contact left a stale entry that turned a later, unrelated
         // refusal into a snapshot at once.
-        let standing = self.horizon_deferred.get(&node).copied();
-        let live = standing.is_some_and(|set| self.deferral_tick <= set.saturating_add(1));
-        match (live, self.deferral_open) {
+        match (self.second_ask_owed(node), self.deferral_open) {
             (true, _) => {
                 self.horizon_deferred.remove(&node);
                 HorizonDecision::Snapshot
@@ -7286,7 +7288,14 @@ impl PeerStalls {
         }
     }
 
-    /// A round with `node` was answered with a window: whatever was set aside for
+    /// Whether a pull from `node` was set aside in this tick or the one before, and
+    /// not asked for again since.
+    fn second_ask_owed(&self, node: NodeId) -> bool {
+        let standing = self.horizon_deferred.get(&node);
+        standing.is_some_and(|set| self.deferral_tick <= set.saturating_add(1))
+    }
+
+    /// A pull from `node` was answered with a window: whatever was set aside for
     /// it is settled.
     fn horizon_resolved(&mut self, node: NodeId) {
         self.horizon_deferred.remove(&node);
@@ -9773,11 +9782,12 @@ impl PeerStalls {
     }
 
     /// Whether the window of the repair under way against `peer` has this round to itself, asked once for each round. Not
-    /// where a whole-database pull is part-way, which brings the collection, and not on a connection that was quiet too
-    /// long before it.
+    /// where a whole-database pull is part-way, which brings the collection, nor where a pull that was set aside is owed its
+    /// second ask, which begins one (ADR-224), and not on a connection that was quiet too long before it.
     fn window_has_the_round(&mut self, peer: NodeId, clock: &RoundClock) -> bool {
         let owed = self.repairs.get_mut(&peer).is_some_and(|r| std::mem::take(&mut r.window_owed));
-        owed && !self.whole_pull_held(peer) && !clock.quiet_too_long()
+        let pull_first = self.whole_pull_held(peer) || self.second_ask_owed(peer);
+        owed && !pull_first && !clock.quiet_too_long()
     }
 
     /// How long `peer` took over the last window of the repair under way, as an estimate of the next.

@@ -80,6 +80,15 @@ impl Pair {
         assert!(self.stalls.plan_repair(self.a.node_id(), self.collection, repair));
     }
 
+    fn plan(&mut self, snapshot: bool) {
+        if snapshot {
+            let peer = self.a.node_id();
+            assert!(self.stalls.plan_repair(peer, self.collection, Repair::Snapshot));
+        } else {
+            self.plan_replay();
+        }
+    }
+
     fn repairing(&self) -> bool {
         self.stalls.repairing(self.a.node_id())
     }
@@ -531,6 +540,78 @@ async fn a_window_that_fails_takes_one_round_from_the_pull_and_no_more() {
     assert!(pair.holds(2_000_001));
 }
 
+/// A window that has a round to itself comes with no pull, so this member may be behind its peer. The check is not made
+/// then, also where that window is the repair's last: it would report as missing what the peer has just made.
+#[tokio::test]
+async fn a_window_with_a_round_to_itself_makes_no_check() {
+    for snapshot in [false, true] {
+        let mut pair = a_member_that_lost_a_document(MAX_BATCH as i64 + 100).await;
+        pair.stalls.set_pages_for(Duration::ZERO);
+        pair.plan(snapshot);
+        pair.round(None).await;
+        let mut rounds = 0;
+        while pair.repairing() {
+            rounds += 1;
+            assert!(rounds <= 8, "the repair does not end, a snapshot: {snapshot}");
+            let new = format!("new{rounds}");
+            pair.a.create_collection("shop", &new).unwrap();
+            pair.repairs().window_owed = true;
+            let outcome = pair.round(None).await;
+            assert!(pair.b().get_collection("shop", &new).is_err(), "premise: nothing is pulled");
+            assert_eq!(outcome.divergent, None, "a snapshot: {snapshot}, round {rounds}");
+        }
+        assert!(rounds > 0 && pair.holds(LOST), "premise: its last window had a round to itself");
+        let outcome = pair.round(None).await;
+        assert_eq!(outcome.divergent, Some(BTreeSet::new()), "the check comes with the next pull");
+    }
+}
+
+/// A pull that is set aside is asked for again in the next tick at the latest, and refused again it brings the peer's
+/// whole state (ADR-224). A window of the repair behind it is no answer to that pull, and one that did not fit behind it
+/// does not take its next round.
+#[tokio::test]
+async fn a_repair_does_not_put_off_the_second_ask_of_a_pull_that_was_set_aside() {
+    for (snapshot, fits) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("a snapshot: {snapshot}, the window fits behind the pull: {fits}");
+        // Another member's writes, from before the collection of the repair was made.
+        let dir = tempfile::tempdir().unwrap();
+        let third = Engine::open(&dir.path().join("kimmy.redb")).unwrap();
+        let first = third.create_collection("shop", "first").unwrap();
+        third.insert(&first, bson::doc! { "_id": 1 }).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let mut pair = a_member_that_lost_a_document(3 * MAX_BATCH as i64).await;
+        pair.stalls.set_pages_for(Duration::ZERO);
+        pair.plan(snapshot);
+        pair.round(None).await;
+        // The peer takes them in and collects them, and nothing of its own: it can serve the replay and not the pull.
+        let scope = kimmy_storage::WalkScope::Background;
+        let window = third.entries_for_peer(Hlc::ZERO, usize::MAX, scope).unwrap();
+        pair.a.apply_batch(&window.entries).unwrap();
+        let nothing = kimmy_storage::RetentionPolicy::new(0, u64::MAX);
+        pair.a.collect_garbage_at(pair.created.wall_ms, nothing).unwrap();
+        if !fits {
+            pair.repairs().window_took = Duration::from_secs(3_600);
+        }
+
+        pair.stalls.allow_horizon_deferral(true);
+        pair.stalls.begin_tick(1);
+        let outcome = pair.round(None).await;
+        let aside = (outcome.pull_set_aside, outcome.horizon_deferred);
+        assert_eq!(aside, (fits, !fits), "premise: set aside: {case}: {outcome:?}");
+        let replays = matches!(pair.repairs().active, Some((_, Repair::Replay { .. })));
+        assert!(pair.repairing() && replays != snapshot, "premise: the repair goes on: {case}");
+        assert!(pair.b().state_held().unwrap().is_empty(), "premise: {case}");
+
+        pair.stalls.begin_tick(2);
+        let outcome = pair.round(None).await;
+        let whole = !pair.b().state_held().unwrap().is_empty();
+        assert!(whole, "the peer's whole state is late: {case}: {outcome:?}");
+        assert!(pair.b().get_collection("shop", "first").is_ok(), "{case}");
+        assert!(!pair.repairing() && pair.holds(LOST), "and the repair ends with it: {case}");
+        assert_eq!(pair.claimed_and_not_held(), Vec::<i64>::new(), "{case}");
+    }
+}
+
 /// What the pull in front of a repair's window can be answered. (One that stops behind a parked event is not among them:
 /// only a batch without a window stops so.)
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -682,12 +763,7 @@ async fn a_repair_comes_to_its_end_whatever_the_pull_before_it_is_answered() {
     for (answer, snapshot) in Answer::EACH.into_iter().flat_map(|a| [(a, false), (a, true)]) {
         let mut pair = a_member_that_lost_a_document(MAX_BATCH as i64 + 100).await;
         answer.arrange(&mut pair).await;
-        if snapshot {
-            let peer = pair.a.node_id();
-            assert!(pair.stalls.plan_repair(peer, pair.collection, Repair::Snapshot));
-        } else {
-            pair.plan_replay();
-        }
+        pair.plan(snapshot);
         let (mut rounds, mut came) = (Vec::new(), false);
         while pair.repairing() && rounds.len() < 5 {
             let new = answer.before_a_round(&mut pair, rounds.len() as i64 + 1);
