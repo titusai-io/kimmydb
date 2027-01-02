@@ -961,7 +961,7 @@ mod tests {
     /// its tests read, so all three are exempt as files.
     const AUDITED_FILES: [&str; 3] =
         ["faults.rs", "key_walk_tests.rs", "violations_table_tests.rs"];
-    const AUDITED_FNS: [(&str, &str); 26] = [
+    const AUDITED_FNS: [(&str, &str); 29] = [
         ("engine.rs", "append_row_of"),
         // batched local oplog append: writes OPLOG and clears OPLOG_HELD under Position::Raise,
         // flushing OPLOG_VERSIONS and OPLOG_WITNESSED once in `BulkWriteTables::finish` so I holds
@@ -1000,6 +1000,16 @@ mod tests {
         ("out_loss_record_tests.rs", "release_without_entering"),
         // test code: holds an entry as information under a mark, as an entry ahead of its position is
         ("out_loss_record_tests.rs", "hold_as_information"),
+        // test code: builds a store whose expiry entry was already collected, or holds an entry under OPLOG_HELD
+        (
+            "expired_versions_tests.rs",
+            "what_a_member_tells_for_a_page_is_kept_where_the_page_changes_nothing",
+        ),
+        (
+            "expiry_reader_tests.rs",
+            "the_vectors_of_a_newer_version_stand_above_the_marker_of_an_expiry",
+        ),
+        ("expiry_reader_tests.rs", "a_held_write_is_asked_for_though_a_later_expiry_stands"),
         // a test build's second store, in memory: every row of the store of an engine, as it is, in one transaction
         ("capture/equivalence.rs", "table"),
     ];
