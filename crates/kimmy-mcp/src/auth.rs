@@ -138,10 +138,10 @@ async fn authenticate(
             e.to_string(),
         )
     };
-    // Its room goes back when this function is left: the answer is counted then.
-    let Kept { lease, room: _room } = std::mem::take(&mut *hold.kept());
+    // Its room goes back when this function is left, unless the answer is counted in it.
+    let Kept { lease, room } = std::mem::take(&mut *hold.kept());
     let Some(mut lease) = lease else {
-        let sent = kimmy_api::count_until_sent(&state, body, from.client());
+        let sent = kimmy_api::count_until_sent(&state, body, from.client(), room);
         return Ok(Response::from_parts(parts, sent.await.map_err(failed)?));
     };
     // The response has been written: the value and the text it was written from are gone, and what

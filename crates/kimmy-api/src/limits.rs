@@ -715,50 +715,85 @@ impl HttpBody for InPieces {
     }
 }
 
-/// Room for one more answer to `client` ([`crate::unsent`]), waited for where there is none. For a
-/// read whose answer another crate makes: it may be a small one or a large one, so there is room for
-/// either. It is to be kept until the answer has been counted ([`count_until_sent`]).
+/// Room for one more answer to `client` ([`crate::unsent`]), for a read whose answer another crate
+/// makes: room of a small one, waited for where there is none, and of a large one if there is some
+/// now. Without that ([`RoomToSend::for_large`]) the read is to be made as a small one, and where it
+/// is more than that, made again with [`room_for_large`]. The room is to be kept until the answer has
+/// been counted ([`count_until_sent`]).
 pub async fn room_to_send(
     state: &crate::state::AppState,
     client: Option<std::net::SocketAddr>,
 ) -> RoomToSend {
     let (small, unsent) = (state.page_memory().small(), state.page_memory().unsent());
-    let mut large = None;
-    // Whoever waits for one of the two does not keep the other meanwhile.
-    loop {
-        if !small.has_room(client) {
-            large = None;
-        }
-        let of_small = small.turn(client, ANSWER_CHUNK_BYTES).await;
-        large = large.or_else(|| unsent.room_now(client, crate::unsent::TURN_BYTES));
-        if large.is_some() {
-            return RoomToSend { _rooms: crate::unsent::Rooms { small: of_small, large } };
-        }
-        drop(of_small);
-        large = Some(unsent.turn(client, crate::unsent::TURN_BYTES).await);
+    // Who waits for small room has none of the larger answers in hand.
+    let small = small.turn(client, ANSWER_CHUNK_BYTES).await;
+    let large = unsent.room_now(client, crate::unsent::TURN_BYTES);
+    RoomToSend { rooms: crate::unsent::Rooms { small, large }, waited_large: false }
+}
+
+/// Room for a large answer to `client`, waited for where there is none. Who calls it has let go of
+/// what [`room_to_send`] gave.
+pub async fn room_for_large(
+    state: &crate::state::AppState,
+    client: Option<std::net::SocketAddr>,
+) -> RoomToSend {
+    let large = state.page_memory().unsent().turn(client, crate::unsent::TURN_BYTES).await;
+    RoomToSend {
+        rooms: crate::unsent::Rooms { small: None, large: Some(large) },
+        waited_large: true,
     }
 }
 
-/// What [`room_to_send`] waited for. Dropped, it goes to who waits.
+/// What [`room_to_send`] or [`room_for_large`] waited for. Dropped, it goes to who waits.
 #[derive(Debug)]
 pub struct RoomToSend {
-    _rooms: crate::unsent::Rooms,
+    rooms: crate::unsent::Rooms,
+    /// True only when `rooms.large` was waited for in [`room_for_large`], not taken without
+    /// waiting in [`room_to_send`].
+    waited_large: bool,
+}
+
+impl RoomToSend {
+    /// Whether there is room for a large answer.
+    pub fn for_large(&self) -> bool {
+        self.rooms.large.is_some()
+    }
 }
 
 /// `body`, which is complete already and is held by no lease, as one that is counted among what
-/// waits to be sent ([`crate::unsent`]), unless it is small. It does not wait: it is there.
+/// waits to be sent ([`crate::unsent`]), unless it is small. It does not wait: it is there. `room`
+/// is what was had for it before it was made: an answer that waited for large room stays in it,
+/// however short it turned out; one that took large room without waiting gives it back and uses its
+/// small room.
 pub async fn count_until_sent(
     state: &crate::state::AppState,
     body: axum::body::Body,
     client: Option<std::net::SocketAddr>,
+    room: Option<RoomToSend>,
 ) -> Result<axum::body::Body, axum::Error> {
     let Some(length) = HttpBody::size_hint(&body).exact() else { return Ok(body) };
     let (pages, chunks) = (state.page_memory(), chunks_of(body).await?);
-    if crate::unsent::Unsent::counts(usize::try_from(length).unwrap_or(usize::MAX)) {
-        return Ok(pages.unsent().send(HeldBody::from_chunks(chunks, None), None, client));
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    if crate::unsent::Unsent::counts(length) {
+        let large = room.and_then(|room| room.rooms.large);
+        return Ok(pages.unsent().send(HeldBody::from_chunks(chunks, None), large, client));
     }
     let answer = ChunkedBody::from_chunks(chunks).into_one();
-    Ok(axum::body::Body::from(pages.small().send(answer, None, client)))
+    let sent = match room {
+        Some(RoomToSend {
+            rooms: crate::unsent::Rooms { large: Some(large), .. },
+            waited_large: true,
+        }) => {
+            large.resize(length);
+            crate::unsent::on_its_way(answer, large)
+        }
+        Some(RoomToSend { rooms: crate::unsent::Rooms { small, large }, waited_large: false }) => {
+            drop(large);
+            pages.small().send(answer, small, client)
+        }
+        _ => pages.small().send(answer, None, client),
+    };
+    Ok(axum::body::Body::from(sent))
 }
 
 async fn chunks_of(mut body: axum::body::Body) -> Result<Vec<Bytes>, axum::Error> {

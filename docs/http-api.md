@@ -485,7 +485,7 @@ chunk, and in HTTP/2 the request is reset. A page of up to 1 MiB, which is 100 d
 **Read the answers as they come.** Those of more than 64 KiB, of a `find` or of one document, have a bound
 for each connection until they have been sent: 21 MiB with 1 GiB of memory, 69 MiB with 2 GiB, 150 MiB with 4 GiB.
 The next large read on that connection is not refused. It waits until the client has read some of them, and
-small reads by `_id` go past it. All connections together have four times that, and when others wait for it, an
+small reads go past it. All connections together have four times that, and when others wait for it, an
 answer of more than 64 KiB that has not been read for 30 s is ended as a large page is
 ([ADR-326](decisions.md#adr-326--what-waits-to-be-sent-has-a-bound-for-each-connection)).
 

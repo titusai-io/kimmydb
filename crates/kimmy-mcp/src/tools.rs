@@ -592,10 +592,33 @@ impl KimmyMcp {
             covers: None,
         };
         let (db, coll) = (&args.database, &args.collection);
-        // A connection with much that is not sent waits before the work, as over REST.
-        let room = kimmy_api::room_to_send(&self.state, crate::auth::client(&ctx)).await;
+        // A connection with much that is not sent waits before the work, as over REST. Where there
+        // is no room for a large answer the find is made as a small one, and made again in its turn
+        // if it is more than that. It is authorized once for both.
+        let client = crate::auth::client(&ctx);
+        let room = kimmy_api::room_to_send(&self.state, client).await;
+        let find = match exec::prepare_value_find(&self.state, &auth, db, coll, params) {
+            Ok(find) => find,
+            Err(refused) => return render(&self.state, Err(refused)),
+        };
+        if !room.for_large() {
+            match find.small(written).await.transpose() {
+                None => {}
+                Some(Ok(answer)) if !is_small(&answer, &ctx.id) => {}
+                Some(answer) => {
+                    AnswerHold::keep_room(&ctx, room);
+                    return render(&self.state, answer);
+                }
+            }
+        }
+        let room = if room.for_large() {
+            room
+        } else {
+            drop(room);
+            kimmy_api::room_for_large(&self.state, client).await
+        };
         AnswerHold::keep_room(&ctx, room);
-        let answer = exec::find_value_held(&self.state, &auth, db, coll, params, written);
+        let answer = find.held(written);
         // What the documents take, and what is made of them, is held until the answer has been
         // sent.
         let answer = answer.map(|(answer, lease)| {
@@ -1108,6 +1131,22 @@ fn written(doc: &Value) -> usize {
     };
     // And the comma after it, in each of the three.
     3 + content.bytes + 2 * text.bytes + text.lines + text.escaped
+}
+
+/// Whether the response of `answer` is a small one: no longer than one piece, with what stands
+/// around it: that holds the `id` of the request, which the client chose. It holds the answer as
+/// structured content, and once more as a text that is JSON inside of JSON.
+fn is_small(answer: &Value, id: &impl serde::Serialize) -> bool {
+    const AROUND: usize = 512;
+    let content = Written::of(|count| serde_json::to_writer(count, answer));
+    let text = if deeper_than(answer, PRETTY_LEVELS) {
+        content
+    } else {
+        Written::of(|count| serde_json::to_writer_pretty(count, answer))
+    };
+    let id = Written::of(|count| serde_json::to_writer(count, id));
+    let response = content.bytes + text.bytes + text.lines + text.escaped + id.bytes;
+    response + AROUND <= kimmy_api::limits::ANSWER_CHUNK_BYTES
 }
 
 /// A writer that keeps nothing of a JSON text but its length, and how many of its characters take

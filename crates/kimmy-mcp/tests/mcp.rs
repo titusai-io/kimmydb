@@ -1955,6 +1955,233 @@ async fn a_find_waits_while_its_connection_has_too_much_that_is_not_sent() {
     assert_eq!(answer.into_body().collect().await.unwrap().to_bytes(), other);
 }
 
+/// A `find` whose answer is small waits for no large answers that other connections do not read: it
+/// is made at once as a small one. One whose answer is large waits for room, and is then what it is
+/// without waiting (ADR-326).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_find_does_not_wait_for_the_large_answers_of_others() {
+    use http_body_util::BodyExt;
+
+    let server = Server::start().await;
+    seed(&server);
+    // All connections together may have 4 MiB that wait.
+    server.state.set_page_memory(8 << 20, 0);
+    server.engine.create_collection("sales", "texts").unwrap();
+    server.engine.create_collection("sales", "nothing").unwrap();
+    let meta = server.engine.get_collection("sales", "texts").unwrap();
+    let text = "x".repeat(1_000);
+    let docs = (0..200).map(|i| bson::doc! { "_id": i, "text": &text }).collect();
+    server.engine.insert_many(&meta, docs).unwrap();
+    let find = |port: u16, coll: &'static str, asked: Value| {
+        let client = Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        call_unread_from(&server, client, ("find", coll, asked))
+    };
+    let whole = |answer: axum::response::Response| async move {
+        answer.into_body().collect().await.unwrap().to_bytes()
+    };
+    let small = [
+        ("texts", json!({ "limit": 1 })),
+        ("texts", json!({ "sort": { "_id": -1 }, "limit": 2, "explain": true })),
+        ("texts", json!({ "filter": { "_id": 7 } })),
+        ("nothing", json!({})),
+    ];
+    let large = [
+        ("texts", json!({ "limit": 200 })),
+        ("texts", json!({ "sort": { "_id": -1 }, "limit": 200, "explain": true })),
+        // The documents are under two pieces of what is made of them, and the answer is over one.
+        ("texts", json!({ "limit": 40 })),
+    ];
+    let soon = std::time::Duration::from_secs(20);
+    let mut expected = Vec::new();
+    for (coll, asked) in small.iter().chain(&large) {
+        expected.push(whole(find(9, coll, asked.clone()).await).await);
+    }
+    assert!(expected[..small.len()].iter().all(|answer| answer.len() <= 64 * 1024));
+    assert!(expected[small.len()..].iter().all(|answer| answer.len() > 64 * 1024));
+
+    // Others take all of it, and read none: until one of them has to wait.
+    let mut unread = Vec::new();
+    let short = std::time::Duration::from_millis(500);
+    'full: for port in 10..40 {
+        for _ in 0..3 {
+            let next = find(port, "texts", json!({ "limit": 200 }));
+            match tokio::time::timeout(short, next).await {
+                Ok(answer) => unread.push(answer),
+                Err(_) => break 'full,
+            }
+        }
+    }
+    assert!(unread.len() < 90, "the room was never all taken");
+    for ((coll, asked), expected) in small.iter().zip(&expected) {
+        let answer = tokio::time::timeout(soon, find(1, coll, asked.clone())).await;
+        let answer = whole(answer.expect("it does not wait")).await;
+        assert_eq!(&answer, expected, "{asked}");
+    }
+    let mut waits: Vec<_> =
+        large.iter().map(|(coll, asked)| Box::pin(find(1, coll, asked.clone()))).collect();
+    for read in &mut waits {
+        assert!(tokio::time::timeout(short, read).await.is_err(), "it waits");
+    }
+    drop(unread);
+    for (read, expected) in waits.into_iter().zip(&expected[small.len()..]) {
+        let answer = tokio::time::timeout(soon, read).await.expect("its turn");
+        assert_eq!(&whole(answer).await, expected);
+    }
+}
+
+/// A server on which `sales.texts` has 200 documents of 1 KB and all of the room of the large
+/// answers is taken by finds of all of them that nobody reads.
+async fn with_no_large_room() -> (Server, Vec<axum::response::Response>) {
+    let server = Server::start().await;
+    seed(&server);
+    server.state.set_page_memory(8 << 20, 0);
+    server.engine.create_collection("sales", "texts").unwrap();
+    let meta = server.engine.get_collection("sales", "texts").unwrap();
+    let text = "x".repeat(1_000);
+    let docs = (0..200).map(|i| bson::doc! { "_id": i, "text": &text }).collect();
+    server.engine.insert_many(&meta, docs).unwrap();
+    let mut unread = Vec::new();
+    // A debug build takes long for a first request.
+    let long = std::time::Duration::from_secs(5);
+    'full: for port in 10..40 {
+        for _ in 0..3 {
+            match tokio::time::timeout(long, find_texts(&server, port, json!({ "limit": 200 })))
+                .await
+            {
+                Ok(answer) => unread.push(answer),
+                Err(_) => break 'full,
+            }
+        }
+    }
+    assert!((1..90).contains(&unread.len()), "the room was never all taken: {}", unread.len());
+    (server, unread)
+}
+
+async fn find_texts(server: &Server, port: u16, asked: Value) -> axum::response::Response {
+    let client = Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    call_unread_from(server, client, ("find", "texts", asked)).await
+}
+
+/// Where there is no large room, no more finds are made at one time than there are permits of the
+/// scans, unless they read a few `_id`s. One that waits for large room keeps no permit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_find_without_large_room_is_made_with_a_permit() {
+    let (server, unread) = with_no_large_room().await;
+    let permits = server.state.walk_permits.available_permits();
+    let all = u32::try_from(permits).unwrap();
+    let all = server.state.walk_permits.acquire_many(all).await.unwrap();
+    let (soon, short) = (std::time::Duration::from_secs(20), std::time::Duration::from_millis(500));
+    let sorted = json!({ "sort": { "_id": -1 }, "skip": 150, "limit": 1 });
+    let mut waits = Box::pin(find_texts(&server, 1, sorted));
+    assert!(tokio::time::timeout(short, &mut waits).await.is_err(), "it has no permit");
+    let by_id = find_texts(&server, 2, json!({ "filter": { "_id": 7 } }));
+    let by_id = tokio::time::timeout(soon, by_id).await.expect("it needs none");
+    assert_eq!(by_id.status(), 200);
+    drop(all);
+    let answer = tokio::time::timeout(soon, waits).await.expect("its permit");
+    assert_eq!(answer.status(), 200);
+
+    let mut large = Box::pin(find_texts(&server, 1, json!({ "limit": 200 })));
+    assert!(tokio::time::timeout(short, &mut large).await.is_err(), "it waits");
+    assert_eq!(server.state.walk_permits.available_permits(), permits, "and keeps no permit");
+    drop(unread);
+    tokio::time::timeout(soon, large).await.expect("its turn");
+}
+
+/// Counts the records of the audit.
+struct Audits(Arc<std::sync::atomic::AtomicUsize>);
+
+impl tracing::Subscriber for Audits {
+    fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
+        of.target() == "kimmy::audit"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A find that is tried as a small one and made again in its turn is authorized once.
+#[tokio::test]
+async fn a_find_that_was_made_twice_has_one_audit_record() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (server, unread) = with_no_large_room().await;
+    let records = Arc::new(AtomicUsize::new(0));
+    // With one subscriber only, another thread can settle that nobody listens.
+    let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _guard = tracing::subscriber::set_default(Audits(Arc::clone(&records)));
+    let mode = kimmy_api::audit::mode();
+    kimmy_api::audit::set_mode(kimmy_api::AuditMode::All);
+    let mut waits = Box::pin(find_texts(&server, 1, json!({ "limit": 200 })));
+    let short = std::time::Duration::from_millis(500);
+    assert!(tokio::time::timeout(short, &mut waits).await.is_err(), "it waits");
+    drop(unread);
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(20), waits).await;
+    kimmy_api::audit::set_mode(mode);
+    assert_eq!(answer.expect("its turn").status(), 200);
+    assert_eq!(records.load(Ordering::SeqCst), 1);
+}
+
+/// Unread small MCP finds (`<= 64 KiB`) taken while large room is free must be counted in `Small`,
+/// never occupy `Unsent`, and never starve another connection's large read.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_unread_finds_do_not_starve_large_reads_of_other_connections() {
+    use http_body_util::BodyExt;
+
+    let server = Server::start().await;
+    seed(&server);
+    // unsent.all = 2 MiB, unsent.of_one = 512 KiB, small.all = 1 MiB.
+    server.state.set_page_memory(4 << 20, 0);
+    server.engine.create_collection("sales", "texts").unwrap();
+    let meta = server.engine.get_collection("sales", "texts").unwrap();
+    let mut docs = vec![bson::doc! { "_id": 0, "text": "x".repeat(29_000) }];
+    let small_text = "x".repeat(1_000);
+    docs.extend((1..201).map(|i| bson::doc! { "_id": i, "text": &small_text }));
+    server.engine.insert_many(&meta, docs).unwrap();
+
+    // Verify the single-doc answer is small (<= 64 KiB) and the 200-doc answer is large.
+    let one = find_texts(&server, 9, json!({ "filter": { "_id": 0 }, "limit": 1 }))
+        .await
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert!(one.len() <= 64 * 1024, "expected small answer, got {}", one.len());
+
+    // 5 clients each send up to 10 unread small finds sequentially (~58 KB each -> > unsent.all =
+    // 2 MiB if opportunistic room_now were retained in Unsent).
+    let mut unread = Vec::new();
+    let short = std::time::Duration::from_millis(800);
+    for port in 10u16..15 {
+        for _ in 0..10 {
+            let fut = find_texts(&server, port, json!({ "filter": { "_id": 0 }, "limit": 1 }));
+            match tokio::time::timeout(short, fut).await {
+                Ok(resp) => unread.push(resp),
+                Err(_) => break,
+            }
+        }
+    }
+    assert!(!unread.is_empty(), "some small finds must have completed");
+
+    // Another connection's large read must answer immediately without being starved by Unsent.
+    let large = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        find_texts(&server, 99, json!({ "limit": 200 })),
+    )
+    .await
+    .expect("large read must not be starved by unread small MCP finds");
+    assert_eq!(large.status(), 200);
+    drop((large, unread));
+}
+
 /// The answer of the `aggregate` tool counts against the node's pool of aggregation memory until
 /// it has been sent, as it does over REST (ADR-315): the answers of clients that do not read them
 /// would otherwise be held by nothing, and thirty of them ended a node of 2 GiB. It is what is

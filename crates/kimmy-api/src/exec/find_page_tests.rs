@@ -893,12 +893,21 @@ async fn small_answers_do_not_wait_behind_reads_that_wait_for_larger_ones() {
     while state.page_memory().small().has_room(Some(([127, 0, 0, 1], 1).into())) {
         small.push(tokio::time::timeout(SOON, read(0, 1)).await.expect("it does not wait"));
     }
-    // A scan does not know how long its answer is, and waits with the larger ones.
-    let waits = [3, 4, 5].into_iter().cycle().take(40);
+    // Large answers wait, and so does a scan that has still to find out what its own is.
+    let waits = [4, 5].into_iter().cycle().take(40);
     let mut waits: Vec<_> = waits.map(|path| tokio::spawn(read(path, 1))).collect();
+    let mut scans: Vec<_> = (0..10).map(|_| tokio::spawn(read(3, 1))).collect();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     drop(small);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The scans that answer little are there, whatever waits for room of the larger ones.
+    // In whatever order they had their turns: one that is not read keeps another waiting.
+    while !scans.is_empty() {
+        let next = tokio::time::timeout(SOON, futures::future::select_all(scans));
+        let (answer, _, others) = next.await.expect("it is a small one");
+        drop(answer.unwrap());
+        scans = others;
+    }
     for path in (0..3).cycle().take(20) {
         let answer = tokio::time::timeout(SOON, read(path, 1)).await;
         drop(answer.expect("its client has read all that is small"));
@@ -961,4 +970,449 @@ async fn a_burst_of_scans_that_nobody_reads_stops_no_other_connection() {
         drop(read.await);
     }
     assert_eq!(state.page_memory().small().held(), 0);
+}
+
+/// The answer of a `find` for the client at `port`, read whole.
+async fn answer_to(state: SharedState, coll: &'static str, asked: Value, port: u16) -> Vec<u8> {
+    let client = Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    let found = find_response(&state, &root(), "app", coll, params(&asked), client).await.unwrap();
+    axum::body::to_bytes(found.into_body(), usize::MAX).await.unwrap().to_vec()
+}
+
+/// While all of the room of the larger answers is with clients that do not read, a scan whose answer
+/// is small is answered at once, sorted or not. One whose answer is large is let go, waits, and is
+/// then what it is without waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_small_scan_does_not_wait_for_the_large_answers_of_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = with_small_and_large(&dir);
+    let any = json!({ "s": { "$ne": "y" } });
+    let small = [
+        ("orders", json!({ "filter": any, "limit": 1, "stamps": true, "explain": true })),
+        ("orders", json!({ "sort": { "t": -1 }, "limit": 1, "skip": 1 })),
+        ("empty", json!({})),
+        ("empty", json!({ "sort": { "t": 1 } })),
+    ];
+    let stamped =
+        answer_to(state.clone(), "orders", json!({ "limit": 1, "stamps": true }), 9).await;
+    let stamped: Value = serde_json::from_slice(&stamped).unwrap();
+    let covers = vec![stamped["stamps"][0].as_str().unwrap(); 2_000].join(",");
+    let large = [
+        ("orders", json!({ "filter": any, "limit": 3, "stamps": true, "explain": true })),
+        ("orders", json!({ "sort": { "t": -1 }, "stamps": true, "explain": true })),
+        // Its documents are a small answer, and what stands behind them makes it a large one.
+        (
+            "orders",
+            json!({
+                "filter": any, "limit": 1, "stamps": true,
+                "covers": covers,
+            }),
+        ),
+    ];
+    let soon = std::time::Duration::from_secs(20);
+    let mut expected = Vec::new();
+    for (coll, asked) in small.iter().chain(&large) {
+        expected.push(answer_to(state.clone(), coll, asked.clone(), 9).await);
+    }
+    assert!(expected[..small.len()].iter().all(|answer| answer.len() <= 64 * 1024));
+    assert!(expected[small.len()..].iter().all(|answer| answer.len() > 64 * 1024));
+
+    // Other connections have all of it, and this one has nothing.
+    let mut unread = Vec::new();
+    let unsent = state.page_memory().unsent();
+    for port in 10.. {
+        if !unsent.has_room(Some(([127, 0, 0, 1], 1).into())) {
+            break;
+        }
+        unread.push(read_by(state.clone(), 4, port).await);
+    }
+    for ((coll, asked), expected) in small.iter().zip(&expected) {
+        let answer = answer_to(state.clone(), coll, asked.clone(), 1);
+        let answer = tokio::time::timeout(soon, answer).await.expect("it does not wait");
+        assert!(&answer == expected, "{asked}");
+    }
+    let waits: Vec<_> = large
+        .iter()
+        .map(|(coll, asked)| tokio::spawn(answer_to(state.clone(), coll, asked.clone(), 1)))
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(waits.iter().all(|read| !read.is_finished()), "they wait");
+    assert_eq!(state.page_memory().small().held(), 0, "and keep nothing of the small answers");
+    drop(unread);
+    for (read, expected) in waits.into_iter().zip(&expected[small.len()..]) {
+        let answer = tokio::time::timeout(soon, read).await.expect("its turn").unwrap();
+        assert!(&answer == expected, "{} bytes for {}", answer.len(), expected.len());
+    }
+}
+
+/// What a page that is to stay small holds beside its answer is charged past the first MiB, as the
+/// text of a page is: the documents of a sort and their keys. It goes on with room for that, is
+/// refused without, and is never taken for a large answer.
+#[test]
+fn what_a_small_page_holds_beside_its_answer_is_charged() {
+    use std::cell::Cell;
+
+    let memory = crate::limits::PageMemory::new(64 * UNCOUNTED, 0);
+    let text = |bytes: usize| doc! { "s": "x".repeat(bytes) };
+    for (doc, keys) in
+        [(text(100_000), Vec::new()), (text(10), vec![Bson::String("k".repeat(100_000))])]
+    {
+        let over = Cell::new(false);
+        let held = Held::small(&memory, &over);
+        let page = Page::new(&held, Made::Text, 100);
+        let all: Vec<_> = (0..40).map(|_| page.keep(doc.clone(), &keys).unwrap()).collect();
+        let used = memory.pool().used();
+        assert!((2 * UNCOUNTED..5 * UNCOUNTED).contains(&used), "{used}");
+        drop(all);
+        let left = memory.pool().used();
+        assert!(left <= 2 * crate::limits::ANSWER_CHUNK_BYTES, "{left}");
+
+        let mut others = memory.lease();
+        others.charge(memory.pool().cap() - memory.pool().used()).unwrap();
+        let refused = (0..40).map(|_| page.keep(doc.clone(), &keys)).collect::<Result<Vec<_>, _>>();
+        assert!(refused.is_err() && !over.get(), "it is refused, and not for its length");
+        drop((refused, others));
+        drop(page);
+        assert!(held.into_lease().unwrap().is_none());
+        assert_eq!(memory.pool().used(), 0);
+    }
+}
+
+/// 31 documents of 60 KB, so that a sort of them holds more than a MiB, a document of 1 MiB, and
+/// 2,000 documents with an `_id` of 900 bytes under an index, in memory for pages of 32 MiB.
+fn with_large_sorts(dir: &tempfile::TempDir) -> SharedState {
+    let docs: Vec<_> = (0..31)
+        .map(|i| doc! { "_id": i, "t": i, "s": "x".repeat(60_000) })
+        .chain([doc! { "_id": 90, "t": 1000, "s": "x".repeat(1 << 20) }])
+        .collect();
+    let (state, _) = stored(dir, &docs);
+    state.engine.create_collection("app", "keys").unwrap();
+    let index = vec![kimmy_storage::IndexField::ascending("t")];
+    state.engine.create_index("app", "keys", index, false, None).unwrap();
+    let meta = state.engine.get_collection("app", "keys").unwrap();
+    let docs = (0..2_000).map(|i| doc! { "_id": format!("{i:0>900}"), "t": i }).collect();
+    state.engine.insert_many(&meta, docs).unwrap();
+    with_pages(&state, 32 << 20)
+}
+
+/// Reads of one MiB, by clients that read none of them, until all of the room of the large answers
+/// is taken.
+async fn take_all_large_room(state: &SharedState) -> Vec<axum::response::Response> {
+    let mut unread = Vec::new();
+    let unsent = state.page_memory().unsent();
+    for nth in 0.. {
+        if !unsent.has_room(Some(([127, 0, 0, 1], 1).into())) {
+            break;
+        }
+        let client = Some(([127, 0, 0, 1], 100 + nth / 3).into());
+        let read = get_doc_response(state, &root(), "app", "orders", "90", None, client).await;
+        unread.push(read.unwrap());
+    }
+    unread
+}
+
+/// A small answer waits for no large ones, whatever its read holds to make it: a sort over a MiB,
+/// the keys of an index range, or the answers to `covers`. Those are charged, and where there is no
+/// room for them it is refused as a large page is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_small_answer_of_a_large_read_does_not_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = with_large_sorts(&dir);
+    let sorted = json!({ "sort": { "s": 1 }, "skip": 30, "limit": 1 });
+    let stamped =
+        answer_to(state.clone(), "orders", json!({ "limit": 1, "stamps": true }), 9).await;
+    let stamped: Value = serde_json::from_slice(&stamped).unwrap();
+    let covers = vec![stamped["stamps"][0].as_str().unwrap(); 5_000].join(",");
+    let asked = [
+        ("orders", sorted.clone()),
+        (
+            "orders",
+            json!({
+                "sort": { "s": 1 }, "skip": 30, "limit": 1, "stamps": true,
+                "covers": covers, "projection": { "t": 1 },
+            }),
+        ),
+        ("keys", json!({ "filter": { "t": { "$gte": 0 } }, "skip": 1_900, "limit": 1 })),
+    ];
+    let mut expected = Vec::new();
+    for (coll, asked) in &asked {
+        expected.push(answer_to(state.clone(), coll, asked.clone(), 9).await);
+    }
+    assert!(expected.iter().all(|answer| answer.len() <= 64 * 1024));
+
+    let unread = take_all_large_room(&state).await;
+    let soon = std::time::Duration::from_secs(20);
+    for ((coll, asked), expected) in asked.iter().zip(&expected) {
+        let answer = answer_to(state.clone(), coll, asked.clone(), 1);
+        let answer = tokio::time::timeout(soon, answer).await.expect("it does not wait");
+        assert!(&answer == expected, "{coll}: {} bytes", answer.len());
+    }
+    assert_eq!(state.page_memory().pool().used(), 0);
+
+    // The two that hold it in the account of the pages.
+    let mut others = state.page_memory().lease();
+    others.charge(state.page_memory().pool().cap()).unwrap();
+    for (coll, asked) in [&asked[0], &asked[2]] {
+        let client = Some(([127, 0, 0, 1], 1).into());
+        let auth = root();
+        let found = find_response(&state, &auth, "app", coll, params(asked), client);
+        let found = tokio::time::timeout(soon, found).await.expect("it does not wait in line");
+        assert_eq!(found.unwrap_err().code, ErrorCode::Timeout, "{coll}");
+    }
+    drop((others, unread));
+}
+
+/// Many reads whose sorts are over a MiB and whose answers are small come at one time while there is
+/// no large room: the small answers that are not read keep their bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_answers_of_large_sorts_have_the_bound_of_the_small_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = with_large_sorts(&dir);
+    let sorted = json!({ "sort": { "s": 1 }, "skip": 30, "limit": 1 });
+    let unread_large = take_all_large_room(&state).await;
+    let find = |port: u16| {
+        let (state, asked) = (state.clone(), sorted.clone());
+        async move {
+            let client = Some(([127, 0, 0, 1], port).into());
+            find_response(&state, &root(), "app", "orders", params(&asked), client).await
+        }
+    };
+    let reads: Vec<_> = (0..300).map(|nth| tokio::spawn(find(1 + nth % 2))).collect();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    drop(unread_large);
+    let end = std::time::Instant::now() + SOON;
+    let mut made = 0;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let now = reads.iter().filter(|read| read.is_finished()).count();
+        if now == made && now >= 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "{now} of them were made");
+        made = now;
+    }
+    let permits = state.walk_permits.available_permits();
+    let most = (8 << 20) + (2 + permits) * crate::limits::ANSWER_CHUNK_BYTES;
+    let held = state.page_memory().small().held();
+    assert!(held <= most, "{held} bytes of {made} answers with {permits} permits");
+    for read in &reads {
+        read.abort();
+    }
+    for read in reads {
+        drop(read.await);
+    }
+    assert_eq!(state.page_memory().small().held(), 0);
+}
+
+/// An answer that waited for large room is counted there, however short it turns out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_was_made_in_the_large_room_stays_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = with_large_sorts(&dir);
+    let unread = take_all_large_room(&state).await;
+    let asked = json!({ "sort": { "t": 1 }, "limit": 2 });
+    let client = Some(([127, 0, 0, 1], 1).into());
+    let auth = root();
+    let mut waits = Box::pin(find_response(&state, &auth, "app", "orders", params(&asked), client));
+    let short = std::time::Duration::from_millis(200);
+    assert!(tokio::time::timeout(short, &mut waits).await.is_err(), "it waits for large room");
+
+    // Shrink the first document while the request waits in the large line so its retry is <= 64 KiB.
+    super::update(
+        &state,
+        &root(),
+        "app",
+        "orders",
+        &json!({ "filter": { "_id": 0 }, "update": { "$set": { "s": "" } } }),
+        WriteParams::default(),
+    )
+    .await
+    .unwrap();
+    drop(unread);
+    let found = tokio::time::timeout(SOON, waits).await.expect("its turn").unwrap();
+    assert_eq!(state.page_memory().small().held(), 0);
+    let text = axum::body::to_bytes(found.into_body(), usize::MAX).await.unwrap();
+    assert!((60_000..64 * 1024).contains(&text.len()), "{}", text.len());
+}
+
+/// A small value sort past `DECODED_IN_A_SORT` charges `What::Value` to `PageMemory`, drops
+/// displaced `Kept`s without underflow, and keeps moved values charged in `put_kept`.
+#[test]
+fn a_small_value_sort_past_the_decoded_limit_is_charged_and_kept_balanced() {
+    use std::cell::Cell;
+
+    let memory = crate::limits::PageMemory::new(64 * UNCOUNTED, 0);
+    let over = Cell::new(false);
+    let held = Held::small_values(&memory, &over);
+    let mut page = Page::new(&held, Made::Values(|_| 100), 100);
+    let doc = doc! { "s": "x".repeat(200_000) };
+    let keys = vec![Bson::String("k".repeat(20_000))];
+
+    // 100 docs * ~200 KB = ~20 MB: first ~40 stay as What::Document (<= 8 MiB),
+    // the remaining ~60 become What::Value and must still be charged to PageMemory.
+    let mut all: Vec<_> = (0..100).map(|_| page.keep(doc.clone(), &keys).unwrap()).collect();
+    let used_all = memory.pool().used();
+    assert!(used_all >= 18 * UNCOUNTED, "What::Value past 8 MiB must be charged: {used_all}");
+
+    // Drop 30 What::Value Kept entries (displaced / skipped): pool usage drops proportionally
+    // and must not underflow and release the earlier charge.
+    let tail = all.split_off(70);
+    drop(tail);
+    let used_after_drop = memory.pool().used();
+    assert!(
+        used_after_drop >= 12 * UNCOUNTED && used_after_drop < used_all,
+        "after dropping 30 values: {used_after_drop} (was {used_all})"
+    );
+
+    // Move 15 What::Value Kept entries (~3 MB) into page.values via put_kept, then drop all
+    // remaining Kept entries: page.values must keep their json_held share charged in beside.
+    let kept_for_page = all.split_off(55);
+    drop(all);
+    let seen = kimmy_storage::Seen::from(kimmy_core::Stamp::new(
+        kimmy_core::Hlc::new(1, 0),
+        kimmy_core::NodeId::from_bytes([7; 16]),
+        kimmy_core::Epoch::ZERO,
+    ));
+    for kept in kept_for_page {
+        page.put_kept(seen.clone(), kept).unwrap();
+    }
+    let used_in_page = memory.pool().used();
+    assert!(
+        used_in_page >= 2 * UNCOUNTED,
+        "values moved by put_kept must stay charged while alive in page.values: {used_in_page}"
+    );
+
+    // When PageMemory is full, keeping another What::Value fails without tripping `over`.
+    let mut others = memory.lease();
+    others.charge(memory.pool().cap() - memory.pool().used()).unwrap();
+    let refused = page.keep(doc, &keys);
+    assert!(refused.is_err() && !over.get(), "refused for PageMemory, not length");
+    drop((refused, others, page));
+    assert!(held.into_lease().unwrap().is_none());
+    assert_eq!(memory.pool().used(), 0);
+}
+
+/// Unread small answers from REST `> 16 _id` finds with free large room are counted in `Small`,
+/// never occupy `Unsent`, and do not starve another connection's large read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_answers_with_large_room_free_do_not_occupy_unsent() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = with_large_sorts(&dir);
+    // unsent.all = 2 MiB, unsent.of_one = 512 KiB, small.all = 1 MiB.
+    let state = with_pages(&base, 4 << 20);
+    let ids: Vec<i32> = (0..17).collect();
+    let asked = json!({ "filter": { "_id": { "$in": ids } }, "limit": 1 });
+
+    // 5 clients each send up to 10 unread 60 KB answers sequentially (resizing any opportunistic
+    // room_now down to ~60 KB each time: 5 * ~540 KB > unsent.all = 2 MiB if they stayed in Unsent).
+    let mut unread = Vec::new();
+    let short = std::time::Duration::from_millis(400);
+    for port in 10u16..15 {
+        let client = Some(([127, 0, 0, 1], port).into());
+        let auth = root();
+        for _ in 0..10 {
+            let fut = find_response(&state, &auth, "app", "orders", params(&asked), client);
+            match tokio::time::timeout(short, fut).await {
+                Ok(Ok(resp)) => unread.push(resp),
+                Ok(Err(e)) => panic!("unexpected error: {e:?}"),
+                Err(_) => break,
+            }
+        }
+    }
+    assert!(!unread.is_empty(), "some small finds must have completed");
+    assert!(state.page_memory().small().held() > 0, "small answers must be counted in Small");
+
+    // Another connection's 1 MiB read must answer immediately without waiting in Unsent.
+    let victim = Some(([127, 0, 0, 1], 99).into());
+    let auth = root();
+    let large = get_doc_response(&state, &auth, "app", "orders", "90", None, victim);
+    let large = tokio::time::timeout(std::time::Duration::from_secs(2), large)
+        .await
+        .expect("large read must not be starved by unread small answers")
+        .unwrap();
+    drop((large, unread));
+    assert_eq!(state.page_memory().small().held(), 0);
+}
+
+/// An inline covered exact-key find whose `Behind::write` pushes `text.len()` past 64 KiB
+/// (either via `nextCursor` or via `stamps`/`covers`) must wait in `unsent.turn()` when large
+/// room is full instead of bypassing both accounts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_covered_find_over_64_kib_after_behind_waits_for_large_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = with_large_sorts(&dir);
+
+    // Case 1: 105 docs with 600-byte _id -> 100 docs stay <= 64 KiB in Held, nextCursor pushes > 64 KiB.
+    state.engine.create_collection("app", "cov_cursor").unwrap();
+    state
+        .engine
+        .create_index(
+            "app",
+            "cov_cursor",
+            vec![kimmy_storage::IndexField::ascending("a")],
+            false,
+            None,
+        )
+        .unwrap();
+    let meta = state.engine.get_collection("app", "cov_cursor").unwrap();
+    let docs: Vec<_> = (0..105)
+        .map(|i| doc! { "_id": format!("{i:0>600}"), "a": 1, "x": "x".repeat(26) })
+        .collect();
+    state.engine.insert_many(&meta, docs).unwrap();
+
+    // Case 2: 100 docs of ~200 B + stamps + 93 covers (stays under covers_are_charged, > 64 KiB after Behind::write).
+    state.engine.create_collection("app", "cov_covers").unwrap();
+    state
+        .engine
+        .create_index(
+            "app",
+            "cov_covers",
+            vec![kimmy_storage::IndexField::ascending("a")],
+            false,
+            None,
+        )
+        .unwrap();
+    let meta2 = state.engine.get_collection("app", "cov_covers").unwrap();
+    let docs2: Vec<_> = (0..100).map(|i| doc! { "_id": i, "a": 1, "x": "x".repeat(170) }).collect();
+    state.engine.insert_many(&meta2, docs2).unwrap();
+    // Insert a newer doc in orders so its stamp is not covered ("false," = 6 bytes each).
+    let orders_meta = state.engine.get_collection("app", "orders").unwrap();
+    let (_, newer) = state
+        .engine
+        .insert_many_versioned(&orders_meta, vec![doc! { "_id": 91, "t": 1001 }])
+        .unwrap()[0];
+    let covers = vec![newer.stamp().encode(); 93].join(",");
+
+    let cases = [
+        ("cov_cursor", json!({ "filter": { "a": 1 }, "limit": 100 })),
+        (
+            "cov_covers",
+            json!({ "filter": { "a": 1 }, "limit": 100, "stamps": true, "covers": covers }),
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (coll, asked) in &cases {
+        let ans = answer_to(state.clone(), coll, asked.clone(), 9).await;
+        assert!(ans.len() > crate::limits::ANSWER_CHUNK_BYTES, "{coll}: {}", ans.len());
+        expected.push(ans);
+    }
+
+    let unread = take_all_large_room(&state).await;
+    let short = std::time::Duration::from_millis(300);
+    let mut waits: Vec<_> = cases
+        .iter()
+        .map(|(coll, asked)| Box::pin(answer_to(state.clone(), coll, asked.clone(), 1)))
+        .collect();
+    for (i, read) in waits.iter_mut().enumerate() {
+        assert!(
+            tokio::time::timeout(short, read).await.is_err(),
+            "{}: must wait for large room",
+            cases[i].0
+        );
+    }
+    drop(unread);
+    for ((read, expected), (coll, _)) in waits.into_iter().zip(&expected).zip(&cases) {
+        let ans = tokio::time::timeout(SOON, read).await.expect("its turn");
+        assert!(&ans == expected, "{coll}: {} vs {}", ans.len(), expected.len());
+    }
 }

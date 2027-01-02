@@ -563,7 +563,7 @@ pub fn drop_collection(
 // ---------------------------------------------------------------------------
 
 /// Everything `find` and `count` can be asked to do.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct FindParams {
     pub filter: Option<Value>,
     pub sort: Option<Value>,
@@ -1018,7 +1018,7 @@ fn execute_find(
                     asked,
                     |seen, doc| {
                         let held = top.heap.len();
-                        top.offer(seen, doc, |doc| page.keep(doc))?;
+                        top.offer(seen, doc, |doc, keys| page.keep(doc, keys))?;
                         if top.heap.len() > held {
                             covers.hold()?;
                         }
@@ -1058,7 +1058,10 @@ fn execute_find(
         // the window, as the page of documents does, is not charged, so a `find` that
         // accepts what it reads never asks the pool; the first pass that goes past it
         // makes the lease, and a read that takes another path never does.
-        let keys = IndexKeys::of_a_find(state.aggregate_memory(), window);
+        let keys = IndexKeys {
+            page: Some(&held),
+            ..IndexKeys::of_a_find(state.aggregate_memory(), window)
+        };
         let bounds =
             ScanBounds { stop_after: Some(window), want: Some(window), hold: Some(&keys), asked };
         let id_after = match resume_cursor {
@@ -1130,54 +1133,107 @@ pub fn find(
     coll: &str,
     params: FindParams,
 ) -> Result<Value, ApiError> {
-    find_value_held(state, auth, db, coll, params, |_| 0).map(|(body, _)| body)
+    prepare_value_find(state, auth, db, coll, params)?.held(|_| 0).map(|(body, _)| body)
 }
 
-/// [`find`], also handing back the lease that holds what the value takes, and what is written from
-/// it, in the account of the pages (ADR-322); `None` for a page that is not counted. For a caller
-/// that sends the value ([`crate::limits::hold_until_sent`]). `written` counts the bytes the caller
-/// will make of one document of the answer, all that are alive together: they are charged before
-/// the value is handed over.
-pub fn find_value_held(
-    state: &SharedState,
+/// A `find` for a caller that sends the value: authorized and prepared once, and then made as a
+/// small one ([`Self::small`]), with room of the large answers ([`Self::held`]), or both. `written`
+/// counts the bytes the caller will make of one document of the answer, all that are alive
+/// together: they are charged before the value is handed over.
+pub struct ValueFind<'a> {
+    state: &'a SharedState,
+    resolved: kimmy_storage::Resolved,
+    prepared: PreparedFind,
+    stamps: bool,
+    explain: bool,
+    span: tracing::Span,
+}
+
+pub fn prepare_value_find<'a>(
+    state: &'a SharedState,
     auth: &Auth,
     db: &str,
     coll: &str,
     mut params: FindParams,
-    written: fn(&Value) -> usize,
-) -> Result<(Value, Option<Lease>), ApiError> {
-    let _span = op_span("find", db, Some(coll)).entered();
-    let resolved = authorize_resolved(state, auth, Action::Read, db, coll)?;
-    let filter = parse_filter_by_id(params.filter.take());
-    let prepared = prepare_find(state, &resolved, db, coll, filter, &params)?;
+) -> Result<ValueFind<'a>, ApiError> {
+    let span = op_span("find", db, Some(coll));
+    let (resolved, prepared) = span.in_scope(|| {
+        let resolved = authorize_resolved(state, auth, Action::Read, db, coll)?;
+        let filter = parse_filter_by_id(params.filter.take());
+        let prepared = prepare_find(state, &resolved, db, coll, filter, &params)?;
+        Ok::<_, ApiError>((resolved, prepared))
+    })?;
     let (stamps, explain) = (params.stamps, params.explain);
-    drop(params);
-    let made = Made::Values(written);
-    let (held, covers_written) = (Held::new(state.page_memory()), std::mem::size_of::<Value>());
-    let output = execute_find(state, &resolved, &prepared, made, covers_written, held)?;
+    Ok(ValueFind { state, resolved, prepared, stamps, explain, span })
+}
 
-    let mut body = json!({ "documents": [], "count": output.count });
-    // Moved: `json!` would copy them.
-    body["documents"] = Value::Array(output.values);
-    if stamps {
-        // Parallel to `documents` rather than a field inside each one: the
-        // document is the caller's data and comes back exactly as stored.
-        let stamps: Vec<String> = output.page_stamps.iter().map(|s| s.version.encode()).collect();
-        body["stamps"] = json!(stamps);
-        // For each document, per write asked, whether this member's copy has seen it: read from
-        // the record the document came from.
-        if !prepared.asked.is_empty() {
-            body["covers"] =
-                json!(output.page_stamps.iter().map(|s| &s.covers).collect::<Vec<_>>());
+impl ValueFind<'_> {
+    /// The value, and the lease that holds what it takes, and what is written from it, in the
+    /// account of the pages (ADR-322); `None` for a page that is not counted. It is for a caller
+    /// that has room of the large answers ([`crate::room_to_send`]) and sends the value
+    /// ([`crate::limits::hold_until_sent`]).
+    pub fn held(&self, written: fn(&Value) -> usize) -> Result<(Value, Option<Lease>), ApiError> {
+        self.make(written, Held::new(self.state.page_memory()))
+    }
+
+    /// The same for a caller that has no such room: `None` where the page is more than a small
+    /// one, as soon as that is seen. Of a value that is returned the caller is to ask how long the
+    /// answer is that it makes. It is made with a permit of the scans, as a scan over REST is,
+    /// unless it reads a few `_id`s only, so that no more are made at one time than there are
+    /// permits. The permit goes back before the caller waits for anything.
+    pub async fn small(&self, written: fn(&Value) -> usize) -> Result<Option<Value>, ApiError> {
+        let few = plan::choose_primary_key(&self.prepared.filter).is_some_and(|keys| {
+            is_read_inline(&keys, &self.prepared.filter, self.prepared.asked.len())
+        });
+        let _permit = if few {
+            None
+        } else {
+            let permit = self.state.walk_permits.acquire().await;
+            Some(permit.map_err(|_| ApiError::internal("walk permit semaphore closed"))?)
+        };
+        let over = std::cell::Cell::new(false);
+        let held = Held::small_values(self.state.page_memory(), &over);
+        match self.make(written, held) {
+            _ if over.get() => Ok(None),
+            answer => answer.map(|(answer, _)| Some(answer)),
         }
     }
-    if let Some(next) = output.next {
-        body["nextCursor"] = json!(next.encode());
+
+    fn make(
+        &self,
+        written: fn(&Value) -> usize,
+        held: Held<'_>,
+    ) -> Result<(Value, Option<Lease>), ApiError> {
+        let _span = self.span.enter();
+        let Self { state, resolved, prepared, stamps, explain, .. } = self;
+        let made = Made::Values(written);
+        let covers_written = std::mem::size_of::<Value>();
+        let output = execute_find(state, resolved, prepared, made, covers_written, held)?;
+
+        let mut body = json!({ "documents": [], "count": output.count });
+        // Moved: `json!` would copy them.
+        body["documents"] = Value::Array(output.values);
+        if *stamps {
+            // Parallel to `documents` rather than a field inside each one: the
+            // document is the caller's data and comes back exactly as stored.
+            let stamps: Vec<String> =
+                output.page_stamps.iter().map(|s| s.version.encode()).collect();
+            body["stamps"] = json!(stamps);
+            // For each document, per write asked, whether this member's copy has seen it: read
+            // from the record the document came from.
+            if !prepared.asked.is_empty() {
+                body["covers"] =
+                    json!(output.page_stamps.iter().map(|s| &s.covers).collect::<Vec<_>>());
+            }
+        }
+        if let Some(next) = output.next {
+            body["nextCursor"] = json!(next.encode());
+        }
+        if *explain {
+            body["explain"] = output.stats.to_json();
+        }
+        Ok((body, output.page))
     }
-    if explain {
-        body["explain"] = output.stats.to_json();
-    }
-    Ok((body, output.page))
 }
 
 /// A document as a response, counted among what waits to be sent ([`crate::unsent`]). `rooms` is what
@@ -1278,6 +1334,7 @@ async fn find_response_inner(
     let mut pre_resolved: Option<kimmy_storage::Resolved> = None;
     let (small, unsent) = (state.page_memory().small(), state.page_memory().unsent());
     let mut rooms = Rooms::default();
+    let mut waited_large = false;
     // It is read once, also where the fast path then does not serve it.
     let filter = parse_filter_by_id(params.filter.take());
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
@@ -1295,98 +1352,117 @@ async fn find_response_inner(
         if !small.has_room(client) {
             rooms.small = small.turn(client, crate::limits::ANSWER_CHUNK_BYTES).await;
         }
-        // Where its connection has no room, only a small page is made here.
-        let over = std::cell::Cell::new(false);
-        let held = if unsent.has_room(client) {
-            Held::new(state.page_memory())
-        } else {
-            Held::small(state.page_memory(), &over)
-        };
-        let mut page = Page::new(&held, Made::Text, limit);
-        let page_params = kimmy_storage::CoveredExactPageParams {
-            after: id_cursor.as_ref().map(|c| c.key()),
-            cursor_bound_at: id_cursor.as_ref().and_then(|c| c.bound_at()),
-            skip,
-            limit,
-            stamps: params.stamps,
-            asked: &asked,
-            continuable,
-        };
-        let outcome = {
-            let _work = crate::limits::work_scope(state);
-            state.engine.read_covered_exact_page(
-                db,
-                coll,
-                page_params,
-                kimmy_storage::WalkScope::Request,
-                |meta| {
-                    plan::plan_covered_exact_find(filter, &meta.indexes).map(|p| {
-                        kimmy_storage::CoveredExactKey { index_id: p.index_id, key: p.key }
-                    })
-                },
-                |_doc_key, raw_bson, doc_seen| {
-                    let raw_doc = bson::RawDocument::from_bytes(raw_bson).map_err(|e| {
-                        kimmy_storage::StorageError::Corrupt(format!("corrupt document bson: {e}"))
-                    })?;
-                    page.put_stored(raw_doc).map_err(|e| match e {
-                        kimmy_core::Error::Serialization(e) => {
+        // What the page is held in goes before the request waits for anything.
+        let made_larger = {
+            // Where its connection has no room, only a small page is made here.
+            let over = std::cell::Cell::new(false);
+            let as_small = !unsent.has_room(client);
+            let held = if as_small {
+                Held::small(state.page_memory(), &over).with_stamps_behind(params.stamps)
+            } else {
+                Held::new(state.page_memory())
+            };
+            let mut page = Page::new(&held, Made::Text, limit);
+            let page_params = kimmy_storage::CoveredExactPageParams {
+                after: id_cursor.as_ref().map(|c| c.key()),
+                cursor_bound_at: id_cursor.as_ref().and_then(|c| c.bound_at()),
+                skip,
+                limit,
+                stamps: params.stamps,
+                asked: &asked,
+                continuable,
+            };
+            let outcome = {
+                let _work = crate::limits::work_scope(state);
+                state.engine.read_covered_exact_page(
+                    db,
+                    coll,
+                    page_params,
+                    kimmy_storage::WalkScope::Request,
+                    |meta| {
+                        plan::plan_covered_exact_find(filter, &meta.indexes).map(|p| {
+                            kimmy_storage::CoveredExactKey { index_id: p.index_id, key: p.key }
+                        })
+                    },
+                    |_doc_key, raw_bson, doc_seen| {
+                        let raw_doc = bson::RawDocument::from_bytes(raw_bson).map_err(|e| {
                             kimmy_storage::StorageError::Corrupt(format!(
-                                "json serialization failed: {e}"
+                                "corrupt document bson: {e}"
                             ))
+                        })?;
+                        page.put_stored(raw_doc).map_err(|e| match e {
+                            kimmy_core::Error::Serialization(e) => {
+                                kimmy_storage::StorageError::Corrupt(format!(
+                                    "json serialization failed: {e}"
+                                ))
+                            }
+                            refused => refused.into(),
+                        })?;
+                        if let Some(seen) = doc_seen {
+                            page.seen(seen)?;
                         }
-                        refused => refused.into(),
-                    })?;
-                    page.stamps.extend(doc_seen);
-                    Ok(())
-                },
-            )
-        };
-        let outcome = match outcome {
-            // It is made below, in its turn.
-            Err(_) if over.get() => None,
-            outcome => Some(outcome.map_err(|e| map_collection_err(state, db, coll, e))?),
-        };
+                        Ok(())
+                    },
+                )
+            };
+            let outcome = match outcome {
+                // It is made below, in its turn among the large ones: that was the one try as a
+                // small one. Nothing of the other room is kept meanwhile.
+                Err(_) if over.get() => None,
+                outcome => Some(outcome.map_err(|e| map_collection_err(state, db, coll, e))?),
+            };
 
-        match outcome {
-            None => {}
-            Some(kimmy_storage::CoveredExactPageOutcome::Served {
-                resolved,
-                count,
-                last_doc_key,
-            }) => {
-                let next = last_doc_key.map(|key| {
-                    kimmy_core::CursorToken::Id(kimmy_core::Cursor::from_key_bound(
-                        key,
-                        resolved.visible,
-                    ))
-                });
-                let Page { mut text, stamps, .. } = page;
-                let behind = Behind {
+            match outcome {
+                None => true,
+                Some(kimmy_storage::CoveredExactPageOutcome::Served {
+                    resolved,
                     count,
-                    stamps: params.stamps.then_some(&stamps[..]),
-                    covers: !asked.is_empty(),
-                    next: next.map(|next| next.encode()),
-                    explain: None,
-                };
-                behind.write(&mut text)?;
-                return Ok(find_text_response(
-                    state,
-                    text,
-                    held.into_lease()?,
-                    None,
-                    rooms,
-                    client,
-                ));
-            }
-            Some(kimmy_storage::CoveredExactPageOutcome::Fallback(resolved)) => {
-                if state
-                    .engine
-                    .vector_shadow_is_unsettled(&resolved.meta.db, &resolved.meta.name)?
-                {
-                    return Err(ApiError::vectors_settling(db, coll));
+                    last_doc_key,
+                }) => {
+                    let next = last_doc_key.map(|key| {
+                        kimmy_core::CursorToken::Id(kimmy_core::Cursor::from_key_bound(
+                            key,
+                            resolved.visible,
+                        ))
+                    });
+                    let Page { mut text, stamps, .. } = page;
+                    let behind = Behind {
+                        count,
+                        stamps: params.stamps.then_some(&stamps[..]),
+                        covers: !asked.is_empty(),
+                        next: next.map(|next| next.encode()),
+                        explain: None,
+                    };
+                    behind.write(&mut text)?;
+                    if as_small && text.len() > crate::limits::ANSWER_CHUNK_BYTES {
+                        true
+                    } else {
+                        return Ok(find_text_response(
+                            state,
+                            text,
+                            held.into_lease()?,
+                            None,
+                            rooms,
+                            client,
+                        ));
+                    }
                 }
-                pre_resolved = Some(resolved);
+                Some(kimmy_storage::CoveredExactPageOutcome::Fallback(resolved)) => {
+                    if state
+                        .engine
+                        .vector_shadow_is_unsettled(&resolved.meta.db, &resolved.meta.name)?
+                    {
+                        return Err(ApiError::vectors_settling(db, coll));
+                    }
+                    pre_resolved = Some(resolved);
+                    false
+                }
             }
+        };
+        if made_larger {
+            rooms.small = None;
+            rooms.large = Some(unsent.turn(client, crate::unsent::TURN_BYTES).await);
+            waited_large = true;
         }
     }
 
@@ -1409,77 +1485,98 @@ async fn find_response_inner(
     // where the filter asks for nothing but a few `_id`s.
     //
     // What waits to be sent has a bound as well (ADR-326), and is asked for with the permit in hand:
-    // no more pages are made past it than there are permits. Who waits for that has no permit, and
-    // of the two kinds of room it does not keep the one while it waits for the other.
+    // no more pages are made past it than there are permits. Nobody knows how long the answer will
+    // be. So where there is no room of the larger answers the read does not wait for it, but is made
+    // as a small one, and only one that turns out larger is let go and stands in line. Who waits for
+    // room has no permit, and of the two kinds it does not keep the one while it waits for the other.
     let by_id = plan::choose_primary_key(&prepared.filter);
-    let _permit = loop {
-        if let Some(keys) = &by_id {
-            // On a worker there are as many at one time as there are workers.
-            if !is_read_inline(keys, &prepared.filter, prepared.asked.len()) {
-                rooms.large = unsent.room_now(client, crate::unsent::TURN_BYTES);
-            }
-            break None;
-        }
-        let permit = state
-            .walk_permits
-            .acquire()
-            .await
-            .map_err(|_| ApiError::internal("walk permit semaphore closed"))?;
-        if rooms.small.is_none() && !small.has_room(client) {
-            drop((permit, rooms.large.take()));
-            rooms.small = small.turn(client, crate::limits::ANSWER_CHUNK_BYTES).await;
-        } else if rooms.large.is_none() && !unsent.has_room(client) {
-            drop((permit, rooms.small.take()));
-            rooms.large = Some(unsent.turn(client, crate::unsent::TURN_BYTES).await);
-        } else {
-            break Some(permit);
-        }
-    };
-
     let (stamps, explain) = (params.stamps, params.explain);
     // The JSON is not needed any more, and the read may go on for long.
     drop(params);
-    let find = |held: Held<'_>| {
-        execute_find(state, &resolved, &prepared, Made::Text, COVERS_IN_A_BODY, held)
-    };
-    let output = loop {
-        let found = if by_id.is_some() && rooms.large.is_none() && !unsent.has_room(client) {
-            // A few documents by their `_id`: they are small as a rule, and then nothing waits.
-            let over = std::cell::Cell::new(false);
-            match find(Held::small(state.page_memory(), &over)) {
-                Err(_) if over.get() => None,
-                found => Some(found?),
-            }
-        } else {
-            Some(find(Held::new(state.page_memory()))?)
+    // The whole answer, from as many documents as `held` lets it have.
+    let find = |held: Held<'_>| -> Result<_, ApiError> {
+        let output = execute_find(state, &resolved, &prepared, Made::Text, COVERS_IN_A_BODY, held)?;
+        let FindOutput { mut text, count, page_stamps, stats, next, page, mut covers, .. } = output;
+        let behind = Behind {
+            count,
+            stamps: stamps.then_some(&page_stamps[..]),
+            covers: !prepared.asked.is_empty(),
+            next: next.map(|next| next.encode()),
+            explain: explain.then(|| stats.to_json()),
         };
-        let Some(output) = found else {
+        behind.write(&mut text)?;
+        if let Some(covers) = &mut covers {
+            let listed = page_stamps.iter().map(|seen| seen.covers.len()).sum();
+            drop(page_stamps);
+            covers.release(listed);
+        }
+        Ok((text, page, covers))
+    };
+    // How often this goes round is bounded, because a room that was waited for is kept: at most
+    // one wait for small room, one try as a small one, and one turn in the line for large room
+    // (`waited_large`), after which the answer keeps that room. A scan asks for small room before
+    // its first try (at most 2 `find` calls); a read by `_id` asks behind its first when small
+    // room is short, and does not take large room without waiting again (at most 3 `find` calls).
+    // The permit is kept until the answer is there.
+    let ((text, page, covers), _permit) = loop {
+        let permit = match &by_id {
+            Some(keys) => {
+                // On a worker there are as many at one time as there are workers.
+                if rooms.large.is_none()
+                    && rooms.small.is_none()
+                    && !is_read_inline(keys, &prepared.filter, prepared.asked.len())
+                {
+                    rooms.large = unsent.room_now(client, crate::unsent::TURN_BYTES);
+                }
+                None
+            }
+            None => {
+                let permit = state
+                    .walk_permits
+                    .acquire()
+                    .await
+                    .map_err(|_| ApiError::internal("walk permit semaphore closed"))?;
+                // Who has room of the large answers needs none of the small ones.
+                if rooms.large.is_none() && rooms.small.is_none() && !small.has_room(client) {
+                    drop(permit);
+                    rooms.small = small.turn(client, crate::limits::ANSWER_CHUNK_BYTES).await;
+                    continue;
+                }
+                Some(permit)
+            }
+        };
+        let over = std::cell::Cell::new(false);
+        let as_small = rooms.large.is_none() && !unsent.has_room(client);
+        let found = find(if as_small {
+            Held::small(state.page_memory(), &over).with_stamps_behind(stamps)
+        } else {
+            Held::new(state.page_memory())
+        });
+        // Only the length of the answer says that it is not a small one.
+        let more_than_small = over.get()
+            || matches!(&found, Ok((text, ..)) if text.len() > crate::limits::ANSWER_CHUNK_BYTES);
+        if as_small && more_than_small {
+            drop((found, permit));
             rooms.small = None;
             rooms.large = Some(unsent.turn(client, crate::unsent::TURN_BYTES).await);
+            waited_large = true;
             continue;
-        };
-        // Only now it is known how long it is. A scan is not done twice for that: it asked before.
-        let length = output.text.len();
-        if by_id.is_none() || rooms.small.is_some() || small.has_room_for(client, length) {
-            break output;
         }
-        drop((output, rooms.large.take()));
+        let found = found?;
+        let length = found.0.len();
+        // Only a large room that was waited for keeps a small answer; one taken without waiting is
+        // given back so unread small answers stay in `Small` and never fill `Unsent`.
+        if !waited_large && !crate::unsent::Unsent::counts(length) {
+            rooms.large = None;
+        }
+        let has_its_room = rooms.large.is_some() || rooms.small.is_some();
+        // A scan is not done twice for the small room: it asked before.
+        if has_its_room || by_id.is_none() || small.has_room_for(client, length) {
+            break (found, permit);
+        }
+        drop((found, permit));
         rooms.small = small.turn(client, length).await;
     };
-    let FindOutput { mut text, count, page_stamps, stats, next, page, mut covers, .. } = output;
-    let behind = Behind {
-        count,
-        stamps: stamps.then_some(&page_stamps[..]),
-        covers: !prepared.asked.is_empty(),
-        next: next.map(|next| next.encode()),
-        explain: explain.then(|| stats.to_json()),
-    };
-    behind.write(&mut text)?;
-    if let Some(covers) = &mut covers {
-        let listed = page_stamps.iter().map(|seen| seen.covers.len()).sum();
-        drop(page_stamps);
-        covers.release(listed);
-    }
     Ok(find_text_response(state, text, page, covers, rooms, client))
 }
 
@@ -1505,7 +1602,14 @@ fn find_text_response(
             json_response_of(length, pages.unsent().send(body, rooms.large, client))
         }
         None => {
-            let answer = pages.small().send(body.into_one(), rooms.small, client);
+            let answer = match rooms.large {
+                // Made in the large room, it is counted there until it is sent.
+                Some(room) => {
+                    room.resize(length);
+                    crate::unsent::on_its_way(body.into_one(), room)
+                }
+                None => pages.small().send(body.into_one(), rooms.small, client),
+            };
             json_bytes_response(match covers {
                 Some(covers) => crate::unsent::on_its_way(answer, covers),
                 None => answer,
@@ -1705,7 +1809,7 @@ impl<'a, D> TopK<'a, D> {
         &mut self,
         stamp: impl Into<kimmy_storage::Seen>,
         doc: bson::Document,
-        keep: impl FnOnce(bson::Document) -> kimmy_core::Result<D>,
+        keep: impl FnOnce(bson::Document, &[bson::Bson]) -> kimmy_core::Result<D>,
     ) -> kimmy_core::Result<()> {
         let stamp = stamp.into();
         if self.n == 0 {
@@ -1733,7 +1837,7 @@ impl<'a, D> TopK<'a, D> {
             Some(projection) => projection.project(self.filter, &doc),
         };
         let doc = match doc {
-            Ok(doc) => Ok(keep(doc)?),
+            Ok(doc) => Ok(keep(doc, &keys)?),
             Err(refused) => Err(refused),
         };
         self.heap.push(Ranked { order: self.order, stamp, keys, doc, _held: held });
@@ -4651,6 +4755,9 @@ struct IndexKeys<'a> {
     /// keys are (a write that gathers its range again for each chunk, see
     /// [`IndexKeys::of_a_write`]).
     keep: bool,
+    /// The page of a `find`: a small one counts the keys that are not charged here
+    /// ([`Held::hold_beside`]).
+    page: Option<&'a Held<'a>>,
 }
 
 /// The lease the keys are charged to.
@@ -4681,6 +4788,7 @@ impl<'a> IndexKeys<'a> {
             keys: 0.into(),
             documents: 0.into(),
             keep: false,
+            page: None,
         }
     }
 
@@ -4701,6 +4809,7 @@ impl<'a> IndexKeys<'a> {
             keys: 0.into(),
             documents: 0.into(),
             keep: false,
+            page: None,
         }
     }
 
@@ -4735,6 +4844,7 @@ impl<'a> IndexKeys<'a> {
             keys: 0.into(),
             documents: 0.into(),
             keep: true,
+            page: None,
         }
     }
 }
@@ -4751,6 +4861,10 @@ impl kimmy_storage::KeyHold for IndexKeys<'_> {
         {
             *account = Account::Open(lease(memory));
             charge = self.level();
+            // The lease has them all from here on.
+            if let Some(page) = self.page {
+                page.give_beside(self.held.get() - bytes);
+            }
         }
         let charged = match &mut *account {
             // A lease that is kept has what the request held at the most; what is held now
@@ -4759,7 +4873,10 @@ impl kimmy_storage::KeyHold for IndexKeys<'_> {
                 lease.charge(self.level().saturating_sub(lease.bytes()))
             }
             Account::Open(lease) => lease.charge(charge),
-            Account::Later { .. } => Ok(()),
+            Account::Later { .. } => match self.page {
+                Some(page) => page.hold_beside(bytes),
+                None => Ok(()),
+            },
         };
         #[cfg(test)]
         if charged.is_ok() {
@@ -4775,18 +4892,19 @@ impl kimmy_storage::KeyHold for IndexKeys<'_> {
         let bytes = kimmy_query::budget::held_set_key(len).min(self.held.get());
         self.held.set(self.held.get() - bytes);
         self.keys.set(self.keys.get().saturating_sub(1));
-        if let Account::Open(lease) = &mut *self.account.borrow_mut() {
-            lease.release(bytes);
+        match &mut *self.account.borrow_mut() {
+            Account::Open(lease) => lease.release(bytes),
+            Account::Later { .. } => self.page.iter().for_each(|page| page.give_beside(bytes)),
         }
     }
 
     fn give_all(&self) {
         let bytes = self.held.replace(0);
         self.keys.set(0);
-        if !self.keep
-            && let Account::Open(lease) = &mut *self.account.borrow_mut()
-        {
-            lease.release(bytes);
+        match &mut *self.account.borrow_mut() {
+            Account::Open(lease) if !self.keep => lease.release(bytes),
+            Account::Open(_) => {}
+            Account::Later { .. } => self.page.iter().for_each(|page| page.give_beside(bytes)),
         }
     }
 
@@ -7256,7 +7374,7 @@ mod tests {
                 let all = filter::Filter::AlwaysTrue;
                 let mut top = TopK::new(skip + limit, &order, None, &all);
                 for (stamp, doc) in scrambled.iter().cloned() {
-                    top.offer(stamp, doc, Ok).unwrap();
+                    top.offer(stamp, doc, |doc, _| Ok(doc)).unwrap();
                 }
                 let got: Vec<i64> = top
                     .into_sorted(skip)
@@ -8087,7 +8205,7 @@ mod tests {
         let order = with_id_tiebreak(&[]);
         let mut top = TopK::new(0, &order, None, &filter);
         for (stamp, doc) in all {
-            top.offer(stamp, doc, Ok).unwrap();
+            top.offer(stamp, doc, |doc, _| Ok(doc)).unwrap();
         }
         assert!(top.into_sorted(0).unwrap().is_empty());
     }

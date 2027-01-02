@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use tokio::sync::oneshot;
@@ -18,6 +19,10 @@ use super::{Unsent, on_its_way};
 /// An answer of so many bytes is not counted. A request that waits takes about 14 KB, and one that has
 /// its answer 4 KB beside that, so to let it wait for less takes more memory than it saves.
 const NOT_COUNTED: usize = 12 * 1024;
+
+/// How often one that waits looks whether it can go on. The room that others give back makes more
+/// of it for its connection, and nobody says so.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Small(Arc<Inner>);
@@ -87,7 +92,7 @@ impl Small {
     /// the last of them.
     pub(crate) async fn turn(&self, client: Option<SocketAddr>, bytes: usize) -> Option<Room> {
         let client = client?;
-        let comes = {
+        let mut comes = {
             let mut of_each = self.0.of_each();
             let of = of_each.entry(client).or_default();
             if self.0.has_room(of.held) {
@@ -100,7 +105,12 @@ impl Small {
             of.line.push_back((bytes, turn));
             comes
         };
-        comes.await.ok()
+        loop {
+            match tokio::time::timeout(LOOK_EVERY, &mut comes).await {
+                Ok(room) => return room.ok(),
+                Err(_) => self.0.go_on(self.0.of_each(), client),
+            }
+        }
     }
 
     /// `answer` for `client`, counted until the last of it is written, if it is one that is counted.
@@ -127,28 +137,41 @@ impl Small {
     }
 }
 
-impl Drop for Room {
-    fn drop(&mut self) {
+impl Inner {
+    /// Give those that wait on the connection of `client` their turns, as many as can have one, in
+    /// the order in which they came.
+    fn go_on(
+        self: &Arc<Self>,
+        mut of_each: MutexGuard<'_, HashMap<SocketAddr, OfOne>>,
+        client: SocketAddr,
+    ) {
         let mut go = Vec::new();
-        let mut of_each = self.of.of_each();
-        self.of.held.fetch_sub(self.bytes, Ordering::Relaxed);
-        let Some(of) = of_each.get_mut(&self.client) else { return };
-        of.held -= self.bytes;
-        while self.of.has_room(of.held)
+        let Some(of) = of_each.get_mut(&client) else { return };
+        while self.has_room(of.held)
             && let Some((bytes, turn)) = of.line.pop_front()
         {
             if !turn.is_closed() {
-                go.push((turn, self.of.add(of, self.client, bytes)));
+                go.push((turn, self.add(of, client, bytes)));
             }
         }
         if of.held == 0 {
-            of_each.remove(&self.client);
+            of_each.remove(&client);
         }
         drop(of_each);
         for (turn, room) in go {
             // Of one that has left meanwhile it comes back, and is given back.
             let _ = turn.send(room);
         }
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let mut of_each = self.of.of_each();
+        self.of.held.fetch_sub(self.bytes, Ordering::Relaxed);
+        let Some(of) = of_each.get_mut(&self.client) else { return };
+        of.held -= self.bytes;
+        self.of.go_on(of_each, self.client);
     }
 }
 
@@ -200,8 +223,8 @@ mod tests {
 
     /// Who waits goes on in its turn when its own answers are sent, whatever the others have. One
     /// that gave up takes nothing with it, before its turn and after it.
-    #[test]
-    fn who_waits_goes_on_when_its_own_are_sent() {
+    #[tokio::test]
+    async fn who_waits_goes_on_when_its_own_are_sent() {
         let small = Small::new(4 * ONE);
         let send = |port| small.send(vec![b'x'; ONE].into(), None, at(port));
         let _others: Vec<_> = (2..12).map(send).collect();
@@ -223,9 +246,30 @@ mod tests {
         assert_eq!(small.held(), 10 * ONE);
     }
 
+    /// What the others give back makes more room for a connection, and nobody says so to who waits on
+    /// it: it looks for itself, and those before it go first.
+    #[tokio::test(start_paused = true)]
+    async fn who_waits_sees_that_others_gave_theirs_back() {
+        let small = Small::new(8 * ONE);
+        let send = |port| small.send(vec![b'x'; ONE].into(), None, at(port));
+        let _own = send(1);
+        let others: Vec<_> = (2..9).map(send).collect();
+        let mut waits: Vec<_> = (0..4).map(|_| Box::pin(small.turn(at(1), ONE))).collect();
+        assert!(waits.iter_mut().all(|turn| come(turn).is_none()));
+        drop(others);
+        assert!(come(&mut waits[1]).is_none(), "nobody has said so");
+        let second = waits.remove(1);
+        let second = tokio::time::timeout(2 * LOOK_EVERY, second).await.expect("it looks");
+        let first = come(&mut waits[0]).expect("the one before it had its turn");
+        let third = come(&mut waits[1]).expect("and there was room for the one behind it");
+        assert!(come(&mut waits[2]).is_none(), "half of all is its own now");
+        assert_eq!(small.held(), 4 * ONE);
+        drop((first, second, third));
+    }
+
     /// Requests that come and give up on a connection that stays full leave nothing behind.
-    #[test]
-    fn those_that_gave_up_do_not_add_up_in_the_line() {
+    #[tokio::test]
+    async fn those_that_gave_up_do_not_add_up_in_the_line() {
         let small = Small::new(ONE);
         let _unread = small.send(vec![b'x'; ONE].into(), None, at(1));
         for _ in 0..10_000 {

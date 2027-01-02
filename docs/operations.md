@@ -672,11 +672,13 @@ them all of it (three eighths of what the store leaves of .., .. bytes)`. There 
 - **An ordinary page is not counted there**: up to 1 MiB, which is the default page of 100 documents of 10 KB.
 - **What waits to be sent has its own bound, for each connection and for all**: an eighth of the figure for the pages, and half of it. With
   1 GiB of memory these are 21 and 84 MiB, with 2 GiB 69 and 276. Answers of more than 64 KiB to a `find` or to a read of one document count
-  until they have been sent, and those over 1 MiB in the account above instead. **A read past the bound is not refused. It waits before it does
-  its work**, for as long as a request may take. Small reads by `_id` or by the key of an index go past it.
+  until they have been sent, and those over 1 MiB in the account above instead. **A large read past the bound is not refused. It waits**, for as
+  long as a request may take. A small answer does not wait for it: a `find`, also a scan and that of MCP, is begun without room where there is
+  none, and only one that comes to more than 64 KiB waits and is then made again. What such a read holds beside its answer, as a sort does,
+  is charged to the account above past 1 MiB, and where that has no room the read waits or is refused as a large page is.
   Answers from 12 to 64 KiB have a bound of their own, 42 MiB with 1 GiB of memory, where a connection waits only for what it has not read
   itself. A client that has many large answers
-  under way on one HTTP/2 connection and does not read them holds up itself, so read them as they come, or take fewer at one time
+  under way on one HTTP/2 connection and does not read them holds up its own large reads, so read them as they come, or take fewer at one time
   ([ADR-326](decisions.md#adr-326--what-waits-to-be-sent-has-a-bound-for-each-connection)).
 - **`413 answer_too_large`** that names `the page of documents` is for one page over the limit. A smaller `limit` with `nextCursor`
   reads the same documents, and a `projection` leaves out what is not needed. A sort that no index serves holds the documents that `skip`
