@@ -560,7 +560,7 @@ as that of [the merge state of one write](#memory-of-the-merge-state-of-a-wide-d
   memory 14 MiB of copies, which is some 250 KiB of order lines, with 4 GiB 100 MiB or 1.7 MiB of them. It waits for nine tenths of its
   time at most and is then answered `503 timeout`, with nothing written. It does not wait for reads that have no more than a quarter of the
   account together, and while it waits for those that have more, no insert waits behind it. Otherwise large bodies that come after it may
-  wait for it. Small requests never do. The update of any smaller document takes nothing. Neither does one whose own body
+  wait for it, a `find` with a filter of thousands of ids as long as the update itself. Small requests never do. The update of any smaller document takes nothing. Neither does one whose own body
   has a share already, from 256 KiB on by the count above, which is some 70 fields or 200 values in a list: such an update of a very large
   document meets the bodies of other requests as it did before.
 - `kimmy_request_body_memory_held_bytes` is what is held now, and `kimmy_request_body_memory_refusals_total` counts the requests that

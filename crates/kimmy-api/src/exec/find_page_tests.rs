@@ -547,16 +547,19 @@ fn a_page_that_nobody_reads_gives_its_room_to_who_needs_it() {
         let found = find_response(&state, &auth, "app", "orders", params(&whole), None);
         rt.block_on(found).unwrap().into_body()
     };
+    let began = std::time::Instant::now();
     let (expected, _) = sent_beside(&state, &whole, others.bytes()).unwrap();
 
-    // Read a piece at a time, for longer than a page may be unread, while others ask for its room.
-    memory.set_unread_after(std::time::Duration::from_secs(4));
+    // Read a piece at a time, for longer than a page may be unread, while others ask for its room. On
+    // a slow host more time goes by between two pieces, so the page may be unread for longer there.
+    let after = std::time::Duration::from_secs(4).max(20 * began.elapsed());
+    memory.set_unread_after(after);
     let (mut body, mut read) = (find(), Vec::new());
     while let Some(piece) = rt.block_on(body.frame()) {
         read.extend_from_slice(&piece.unwrap().into_data().unwrap());
         if !body.is_end_stream() {
             assert_eq!(sent(&state, &whole).unwrap_err().code, ErrorCode::Timeout);
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::thread::sleep(after / 20);
         }
     }
     assert!(read == expected.as_bytes(), "all of it");

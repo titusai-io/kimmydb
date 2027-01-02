@@ -1162,17 +1162,18 @@ async fn the_update_of_a_very_large_document_is_refused_when_the_bodies_keep_the
 }
 
 /// Any number of such updates may wait: none takes a thread for it, so the request that has the
-/// account goes on to its end, and gives it back. Here twenty times as many wait as the runtime has
-/// threads. They get their turn in the order they came in, and so do the bodies of an insert and of a
-/// read that come between them.
+/// account goes on to its end, and gives it back. Here more than six times as many wait as the runtime
+/// has threads, and no more than that: each waits 27 s at most, and the last one waits for all. They
+/// get their turn in the order they came in, and so do the bodies of an insert and of a read that come
+/// between them.
 #[test]
 fn updates_that_wait_leave_the_threads_to_the_request_they_wait_for() {
     use futures::StreamExt;
 
     use crate::request_memory::Door;
-    const MANY: usize = 120;
-    const AN_INSERT: usize = 40;
-    const A_READ: usize = 80;
+    const MANY: usize = 40;
+    const AN_INSERT: usize = 14;
+    const A_READ: usize = 27;
     for (name, write) in WRITES {
         let (done, is_done) = mpsc::channel();
         // Were the threads all taken nothing would end, the runtime's own shutdown neither.
