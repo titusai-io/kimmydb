@@ -784,7 +784,8 @@ the `ETag`, a bulk insert answers `etags`, and `if_stamp` takes it (a stamp is
 state, so a write conditional on it is `409 stale` when the stamp or any part of
 the state differs. `GET .../docs/{id}?covers=<stamp>[,<stamp>...]` answers a
 `Kimmy-Covers` header with `true` or `false` per stamp: whether this member's
-copy of the document has seen that write. `find` with `stamps: true` takes the same stamps as `covers` in its body and answers a `covers` array, one list per document, from the record each document was read from. Many stamps against a large page are many answers: over 64 KiB they count to `aggregate.memory_limit_bytes`, and the request is refused with `413 answer_too_large` over it. The create answer and `describe` both carry the policy (`mergePolicy`) and `appendOnly`, and `describe` carries
+copy of the document has seen that write (for an expiry's own stamp, `false`
+once a newer version has replaced it; no client write returns an expiry's stamp). `find` with `stamps: true` takes the same stamps as `covers` in its body and answers a `covers` array, one list per document, from the record each document was read from. Many stamps against a large page are many answers: over 64 KiB they count to `aggregate.memory_limit_bytes`, and the request is refused with `413 answer_too_large` over it. The create answer and `describe` both carry the policy (`mergePolicy`) and `appendOnly`, and `describe` carries
 the guidance above as `mergePolicyGuidance`.
 
 `appendOnly` is an optional boolean (`false` by default), fixed at creation and never

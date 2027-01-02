@@ -1839,7 +1839,7 @@ async fn a_refreshed_document_outlives_its_expiry() {
 }
 
 // ---------------------------------------------------------------------------
-// An expiry ends the version it was decided on, and nothing newer (ADR-NNN)
+// An expiry ends the version it was decided on, and nothing newer (ADR-335)
 // ---------------------------------------------------------------------------
 
 /// A collection of each merge policy, named after it.
