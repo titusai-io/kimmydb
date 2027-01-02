@@ -3067,6 +3067,7 @@ async fn readyz_for_a_stalled_pull_matches_the_document() {
         expected_members: None,
         now: std::time::Instant::now(),
         since: catch_up.marks_seen(),
+        level: None,
     });
     let ready = server.request("GET", "/readyz", None, None).await;
     assert_eq!(ready.status, 200);
@@ -3144,6 +3145,7 @@ fn into_owed_replay(catch_up: &kimmy_cluster::catchup::CatchUp) {
             expected_members: None,
             now,
             since: catch_up.marks_seen(),
+            level: None,
         });
         assert_eq!(decision, Decision::Kept, "{at} s");
     }

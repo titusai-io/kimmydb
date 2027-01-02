@@ -1312,6 +1312,7 @@ pub async fn replicate(engine: Arc<Engine>, config: ReplicationConfig) {
             () = tick_or_now(&mut sync, &mut pull_now) => {
                 // The catching-up wait counts from the first of these (ADR-202).
                 if let Some(catch_up) = &config.catch_up {
+                    catch_up.configure(config.fanout, config.tombstone_retention);
                     catch_up.first_tick(Instant::now());
                 }
                 // Whether the *previous* tick scheduled this one by a reset
@@ -3927,6 +3928,9 @@ pub(crate) fn judge_catch_up_since(
     let vectors = kimmy_storage::blocking(|| {
         Ok::<_, kimmy_storage::StorageError>((engine.witnessed_figure()?, engine.figure_vector()?))
     });
+    // What the level clear needs beside that.
+    let unfinished = stalls.unfinished_whole_pulls();
+    let in_force = engine.names_expired_versions();
     // The pulls that can hold this member, and whether any of them is still moving.
     let (moving, stalled) = stalls.held_pulls(snapshot_from.as_ref(), catch_up.wait(), now);
     #[cfg(test)]
@@ -3949,6 +3953,11 @@ pub(crate) fn judge_catch_up_since(
             expected_members,
             now,
             since,
+            level: Some(crate::level_clear::Level {
+                in_force,
+                unfinished: &unfinished,
+                wall_ms: crate::catchup::now_ms(),
+            }),
         }),
         Err(e) => {
             warn!(error = %e, "could not read this member's vectors to judge the catching-up marker");

@@ -105,8 +105,32 @@ thread_local! {
     static EXPIRY: Cell<Expiry> = const { Cell::new(Expiry::AtOnce) };
     static LEVEL: Cell<Level> = const { Cell::new(Level::No) };
     static FOR_F: std::cell::RefCell<ForF> = std::cell::RefCell::default();
+    static LEVEL_SEEN: std::cell::RefCell<Option<LevelSeen>> =
+        const { std::cell::RefCell::new(None) };
     /// Whether the member that is judged now has reached every member it knows of that is not absent.
     static ASKED_ALL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What the product's [`crate::level_clear::Sights::level_with`] judged when it held: its window and each reached peer's
+/// tick-end time and whether `mine_witnessed` covered what it served.
+struct LevelSeen {
+    within: Duration,
+    reached: BTreeMap<NodeId, (Instant, bool)>,
+}
+
+/// Record the window and contacts that [`crate::level_clear::Sights::level_with`] stood on, for [`World::ahead_of`].
+pub(crate) fn note_level(
+    within: Duration,
+    reached: &BTreeMap<NodeId, (Instant, Reached)>,
+    mine: &VersionVector,
+) {
+    LEVEL_SEEN.set(Some(LevelSeen {
+        within,
+        reached: reached
+            .iter()
+            .map(|(id, (at, peer))| (*id, (*at, mine.covers(&peer.servable))))
+            .collect(),
+    }));
 }
 
 /// Asked by [`CatchUp::evaluate`] where no rule of its own clears the mark.
@@ -133,7 +157,7 @@ pub(crate) fn level_clears(
                 && (knob("NO_COVER", 0) == 1
                     || window.iter().all(|peer| tick.mine_witnessed.covers(&peer.servable)))
         }
-        Level::Known => FOR_F.with_borrow(|f| all_are_level(marker, reached, tick, f)),
+        Level::Known => trial() && FOR_F.with_borrow(|f| all_are_level(marker, reached, tick, f)),
     }
 }
 
@@ -266,12 +290,13 @@ fn addr(i: usize) -> std::net::SocketAddr {
 fn node(n: usize) -> NodeId {
     NodeId::from_bytes([n as u8 + 1; 16])
 }
-fn vv(v: &V) -> VersionVector {
-    let mut out = VersionVector::new();
-    for (o, at) in v.iter().enumerate().filter(|(_, at)| **at > 0) {
-        out.insert(Origin::new(node(o % M), Epoch::from_u64((o / M) as u64)), Hlc::new(*at, 0));
-    }
-    out
+/// The time by the clock on the wall at the start of a run, so that what was written before it has one too.
+const WALL: i64 = 1 << 40;
+
+/// Whether rule (f) is the model's own, [`all_are_level`], with or without something in it broken on purpose, and not the
+/// product's.
+fn trial() -> bool {
+    ["TRIAL", "NOT_ASKED", "NO_COVER", "ANY_REASON"].iter().any(|name| knob(name, 0) == 1)
 }
 fn covers(a: &V, b: &V) -> bool {
     a.iter().zip(b).all(|(a, b)| a >= b)
@@ -566,6 +591,27 @@ impl World {
     fn at(&self, o: usize, k: u64) -> i64 {
         self.wrote[o][k as usize - 1]
     }
+    /// Where the write `k` of the origin `o` stands, as the product reads it: its time, and its place among the writes.
+    fn hlc(&self, o: usize, k: u64) -> Hlc {
+        if k == 0 {
+            return Hlc::ZERO;
+        }
+        Hlc::new(u64::try_from(WALL + self.at(o, k)).unwrap(), k.try_into().unwrap())
+    }
+
+    fn vv(&self, v: &V) -> VersionVector {
+        let mut out = VersionVector::new();
+        for (o, k) in v.iter().enumerate().filter(|(_, k)| **k > 0) {
+            let origin = Origin::new(node(o % M), Epoch::from_u64((o / M) as u64));
+            out.insert(origin, self.hlc(o, *k));
+        }
+        out
+    }
+
+    fn wall_ms(&self) -> u64 {
+        u64::try_from(WALL + self.ms()).unwrap()
+    }
+
     fn linked(&self, a: usize, b: usize) -> bool {
         let lasting = knob("RING", 0) == 1 && a.abs_diff(b) == 2 && self.m.len() == 4;
         self.m[a].up() && self.m[b].up() && !lasting && !self.cut.contains(&(a.min(b), a.max(b)))
@@ -648,12 +694,12 @@ impl World {
     }
 
     fn reached(&mut self, i: usize, said: Said) {
-        let (p, now) = (said.p, self.now);
+        let (p, now, theirs) = (said.p, self.now, self.vv(&said.theirs));
         let m = &mut self.m[i];
         m.reached.push(Reached {
             node: node(p),
-            servable: vv(&said.theirs),
-            witnessed: vv(&said.theirs),
+            servable: theirs.clone(),
+            witnessed: theirs,
             facts: Some(Arc::clone(&said.facts)),
         });
         m.next_try.remove(&p);
@@ -912,7 +958,12 @@ impl World {
                 return;
             }
             me.told.remove(&p);
-            me.c.as_ref().unwrap().pull_begins(now).unwrap();
+            let there: BTreeSet<NodeId> = me.listed.iter().copied().chain([i]).map(node).collect();
+            let c = Arc::clone(me.c.as_ref().unwrap());
+            let level = self.m[i].level;
+            let (held, wall_ms) = (self.vv(&level), self.wall_ms());
+            c.pull_begins_holding(now, node(p), Some(&held), &there, wall_ms).unwrap();
+            let me = &mut self.m[i];
             let left = 1 + me.r.pick(self.cfg.pages);
             me.pulls.insert(p, Pull { grant: None, left, moved: now });
             me.whole_pulls += 1;
@@ -939,16 +990,25 @@ impl World {
             "never heard of",
         ];
         let mine = &self.m[i];
-        let within = FOR_F.with_borrow(|f| f.within).max(wait());
-        let class = |p: usize| match mine.last.get(&p) {
-            Some((at, said))
-                if self.now.duration_since(*at) <= within && covers(&mine.level, &said.theirs) =>
-            {
-                1
-            }
-            _ if !known.contains(&p) && !mine.there.contains_key(&p) => 3,
-            _ if self.is_gone_for(i, p) => 2,
-            _ => 0,
+        let cap = wait().saturating_mul(10);
+        let seen_within = |p: usize| {
+            LEVEL_SEEN.with_borrow(|seen| match seen {
+                Some(seen) => seen.reached.get(&node(p)).is_some_and(|(at, covered)| {
+                    self.now.saturating_duration_since(*at) <= seen.within.min(cap) && *covered
+                }),
+                None => {
+                    let within = FOR_F.with_borrow(|f| f.within).max(wait());
+                    mine.last.get(&p).is_some_and(|(at, said)| {
+                        self.now.duration_since(*at) <= within && covers(&mine.level, &said.theirs)
+                    })
+                }
+            })
+        };
+        let class = |p: usize| match () {
+            () if seen_within(p) => 1,
+            () if !known.contains(&p) && !mine.there.contains_key(&p) => 3,
+            () if self.is_gone_for(i, p) => 2,
+            () => 0,
         };
         let ahead = |p: &usize| *p != i && !covers(&mine.level, &self.m[*p].level);
         CLASSES[(0..self.m.len()).filter(ahead).map(class).min().unwrap_or(0)]
@@ -1020,7 +1080,8 @@ impl World {
         let me = &self.m[i];
         let c = Arc::clone(me.c.as_ref().unwrap());
         let live: BTreeSet<NodeId> = me.members.node_ids();
-        let mine = vv(&me.level);
+        let mine = self.vv(&me.level);
+        let unfinished: BTreeSet<NodeId> = me.pulls.keys().map(|p| node(*p)).collect();
         let held: Vec<(&usize, &Pull)> =
             me.pulls.iter().filter(|(p, _)| me.listed.contains(p)).collect();
         let is_moving = |pull: &Pull| now.duration_since(pull.moved) <= wait();
@@ -1042,6 +1103,7 @@ impl World {
         });
         c.replay_settle();
         c.refresh();
+        LEVEL_SEEN.set(None);
         let decided = c.evaluate(&Tick {
             me: node(i),
             reached: &me.reached,
@@ -1053,6 +1115,12 @@ impl World {
             expected_members: None,
             now,
             since,
+            // The product's rule (f). With SHUT=1 the gate of the version is shut.
+            level: (LEVEL.get() == Level::Known && !trial()).then(|| crate::level_clear::Level {
+                in_force: knob("SHUT", 0) == 0,
+                unfinished: &unfinished,
+                wall_ms: self.wall_ms(),
+            }),
         });
         let Decision::Cleared(rule) = decided else { return };
         // Whom it cleared against: the peers reached within the wait that said that they are not catching up.
@@ -1250,15 +1318,20 @@ impl World {
 
     fn start(&mut self, i: usize) {
         let now = self.now;
-        let (level, expiry) = (self.m[i].level[i], self.expiry);
+        let (level, expiry) = (self.hlc(i, self.m[i].level[i]), self.expiry);
+        let retention = match knob("DAY", 0) {
+            1 => 86_400_000,
+            _ => u64::try_from(self.cfg.ret_ms).unwrap(),
+        };
         let m = &mut self.m[i];
         let c = CatchUp::open(m.dir.path(), wait());
+        c.configure(fanout(), ms(retention));
         if std::mem::take(&mut m.fresh) {
             c.note_store_created_this_run();
             c.arm_replay_at(Hlc::ZERO, None, now).unwrap();
             c.mark_at(CatchUpReason::SeededEmpty, now).unwrap();
         } else {
-            c.arm_replay_at(Hlc::new(level, 0), None, now).unwrap();
+            c.arm_replay_at(level, None, now).unwrap();
         }
         m.c = Some(c);
         m.started = now;

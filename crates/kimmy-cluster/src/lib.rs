@@ -28,6 +28,7 @@ pub mod facts;
 mod guard_answer;
 pub mod guard_rounds;
 pub mod health;
+pub mod level_clear;
 pub mod membership;
 pub mod peers;
 pub(crate) mod pool;

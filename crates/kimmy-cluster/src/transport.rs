@@ -5343,7 +5343,19 @@ where
                 if let Some(catch_up) = &stalls.catch_up {
                     let now = std::time::Instant::now();
                     let marked = if begins {
-                        catch_up.pull_begins(now)
+                        // What it holds before the pull, for the level clear; one that cannot be read covers nothing.
+                        let held = kimmy_storage::blocking(|| engine.witnessed_figure()).ok();
+                        let mut there = stalls.listed_now();
+                        there.insert(engine.node_id());
+                        there.insert(their_node);
+                        let wall_ms = crate::catchup::now_ms();
+                        catch_up.pull_begins_holding(
+                            now,
+                            their_node,
+                            held.as_ref(),
+                            &there,
+                            wall_ms,
+                        )
                     } else {
                         catch_up.mark_again_if_unwritten(now)
                     };
@@ -7713,6 +7725,20 @@ impl PeerStalls {
         progress.scope().is_none()
             && !progress.is_complete()
             && live.is_none_or(|live| live.contains(peer))
+    }
+
+    /// The members the cluster lists live, as this loop has them; none without a membership.
+    fn listed_now(&self) -> std::collections::BTreeSet<NodeId> {
+        self.members.as_ref().map(Members::node_ids).unwrap_or_default()
+    }
+
+    /// The peers a whole-database pull from which has begun and is not complete, whether they are listed or not.
+    pub(crate) fn unfinished_whole_pulls(&self) -> std::collections::BTreeSet<NodeId> {
+        self.snapshots
+            .iter()
+            .filter(|(_, progress)| progress.scope().is_none() && !progress.is_complete())
+            .map(|(peer, _)| *peer)
+            .collect()
     }
 
     /// Whether a whole-database pull from `peer` is about to begin: none is in memory for it,
@@ -18916,6 +18942,7 @@ mod tests {
                 expected_members: None,
                 now: at,
                 since: catch_up.marks_seen(),
+                level: None,
             })
         };
         let secs = Duration::from_secs;

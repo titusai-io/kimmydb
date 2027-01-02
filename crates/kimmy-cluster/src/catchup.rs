@@ -61,6 +61,7 @@ use tracing::{info, warn};
 
 use crate::behind_park::BehindPark;
 use crate::facts::{CatchUpReason, Facts};
+use crate::level_clear::{Level, Sights};
 use crate::membership::Members;
 
 /// The marker's file name, in the data directory.
@@ -168,14 +169,23 @@ pub struct Marker {
     /// More than [`MAX_SEEN`] ids were seen: the set is incomplete, and the
     /// mutual clear is refused.
     pub overflowed: bool,
+    /// The members of `seen` of which this member holds all that they served last, as the level clear asks of one that has
+    /// been away for long ([`crate::level_clear`]).
+    pub covered: BTreeSet<NodeId>,
 }
 
 impl Marker {
     fn new(reason: CatchUpReason) -> Self {
-        Self { reason, since_ms: now_ms(), seen: BTreeSet::new(), overflowed: false }
+        Self {
+            reason,
+            since_ms: now_ms(),
+            seen: BTreeSet::new(),
+            overflowed: false,
+            covered: BTreeSet::new(),
+        }
     }
 
-    /// `key = value` lines: `reason`, `since`, `written_by`, `seen` (one per id)
+    /// `key = value` lines: `reason`, `since`, `written_by`, `seen` and `covered` (one per id)
     /// and `seen_overflow`.
     fn render(&self) -> String {
         let mut out = format!(
@@ -186,6 +196,9 @@ impl Marker {
         );
         for id in &self.seen {
             out.push_str(&format!("seen = {id}\n"));
+        }
+        for id in &self.covered {
+            out.push_str(&format!("covered = {id}\n"));
         }
         if self.overflowed {
             out.push_str("seen_overflow = true\n");
@@ -219,6 +232,14 @@ impl Marker {
                     }
                 }
                 "seen_overflow" => marker.overflowed = value == "true",
+                // A line that is not there means not covered, which holds the level clear and nothing else.
+                "covered" => {
+                    if let Ok(id) = value.parse::<NodeId>()
+                        && marker.covered.len() < MAX_SEEN
+                    {
+                        marker.covered.insert(id);
+                    }
+                }
                 _ => {}
             }
         }
@@ -226,7 +247,7 @@ impl Marker {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -311,6 +332,8 @@ pub struct Tick<'a> {
     pub now: Instant,
     /// The marks seen before this tick's first contact.
     pub since: MarksSeen,
+    /// What the level clear needs beside the rest; `None` where it is not asked.
+    pub level: Option<Level<'a>>,
 }
 
 /// What one tick tells the replay of this member's own origin about who can
@@ -618,6 +641,8 @@ struct State {
     own_event: Option<kimmy_core::Stamp>,
     /// When that line was last said.
     own_warned: Option<Instant>,
+    /// What the level clear has seen of the members under the mark that is held.
+    sights: Sights,
 }
 
 /// What a mark does once the state guard is let go: it says so, and wakes what waits on the gate.
@@ -709,6 +734,7 @@ impl CatchUp {
                 own_parked: Vec::new(),
                 own_event: None,
                 own_warned: None,
+                sights: Sights::default(),
             }),
             created_this_run: AtomicBool::new(false),
             guard_hold: AtomicBool::new(false),
@@ -1069,7 +1095,8 @@ impl CatchUp {
         // One hold from the look at what is held to the end: a clear, or another mark,
         // comes wholly before this one or wholly after it.
         let mut state = self.state.lock();
-        let (marked, woke) = self.mark_under(&mut state, reason, proof, only_if_unwritten, now);
+        let (marked, woke) =
+            self.mark_under(&mut state, reason, proof, only_if_unwritten, now, BTreeSet::new());
         drop(state);
         self.say_mark(woke);
         marked
@@ -1094,6 +1121,7 @@ impl CatchUp {
         proof: Option<(NodeId, kimmy_core::Hlc)>,
         only_if_unwritten: bool,
         now: Instant,
+        covers: BTreeSet<NodeId>,
     ) -> (std::io::Result<()>, Woke) {
         if only_if_unwritten && !(state.marker.is_none() && state.write_failed) {
             return (Ok(()), Woke::No);
@@ -1147,7 +1175,8 @@ impl CatchUp {
                         held.reason = reason;
                         held
                     }
-                    None => Marker::new(reason),
+                    // `covers` is for a member that holds no mark, and for no other.
+                    None => Marker { covered: covers, ..Marker::new(reason) },
                 };
                 if let Err(e) = self.write_under(state, &marker.render()) {
                     return (Err(e), Woke::No);
@@ -1203,7 +1232,8 @@ impl CatchUp {
         let mut state = self.state.lock();
         let gated_by_the_flag = self.raise_own_flag(now);
         state.park_owed = true;
-        let (marked, woke) = self.mark_under(&mut state, CatchUpReason::Restored, None, false, now);
+        let (marked, woke) =
+            self.mark_under(&mut state, CatchUpReason::Restored, None, false, now, BTreeSet::new());
         drop(state);
         if gated_by_the_flag {
             self.changes.send_modify(|n| *n += 1);
@@ -1219,7 +1249,8 @@ impl CatchUp {
         if !(state.park_owed && self.own_flag.load(Relaxed) && state.marker.is_none()) {
             return Ok(());
         }
-        let (marked, woke) = self.mark_under(&mut state, CatchUpReason::Restored, None, false, now);
+        let (marked, woke) =
+            self.mark_under(&mut state, CatchUpReason::Restored, None, false, now, BTreeSet::new());
         drop(state);
         self.say_mark(woke);
         marked
@@ -1292,8 +1323,52 @@ impl CatchUp {
 
     /// A whole-database pull begins: the `snapshot` mark, and since a moving pull
     /// exists from this moment, the stall latch closed at its ask.
+    #[cfg(test)]
     pub(crate) fn pull_begins(&self, now: Instant) -> std::io::Result<()> {
-        let marked = self.mark_at(CatchUpReason::Snapshot, now);
+        self.pull_begins_holding(now, NodeId::from_bytes([0; 16]), None, &BTreeSet::new(), 0)
+    }
+
+    /// [`Self::pull_begins`] against `peer` by a member that holds `held` before the pull, with `there` listed (itself among
+    /// them).
+    ///
+    /// A member that holds no mark writes, with the mark, as covered the members in `held` that are not `there` (and never
+    /// `peer`) and that wrote last before the retention of tombstones: it served as it is without them. One that was replaced
+    /// long ago is known by its origin only and is never sighted, and without this no member of such a cluster, all marked,
+    /// would clear. A member that holds more of one of them is known and ahead, which holds the clear. One that holds a mark
+    /// already writes nothing new into `covered`, and strips `peer` from `covered` on disk at once so a crash before the next
+    /// tick cannot reload stale coverage of the peer it is pulling from.
+    pub(crate) fn pull_begins_holding(
+        &self,
+        now: Instant,
+        peer: NodeId,
+        held: Option<&VersionVector>,
+        there: &BTreeSet<NodeId>,
+        wall_ms: u64,
+    ) -> std::io::Result<()> {
+        let mut state = self.state.lock();
+        state.sights.uncover(&peer);
+        let mut covers = match held {
+            Some(held) if state.marker.is_none() => {
+                old_origins(held, there, state.sights.retention(), wall_ms)
+            }
+            _ => BTreeSet::new(),
+        };
+        covers.remove(&peer);
+        let (mut marked, woke) =
+            self.mark_under(&mut state, CatchUpReason::Snapshot, None, false, now, covers);
+        if marked.is_ok()
+            && !state.write_failed
+            && let Some(mut updated) = state.marker.clone()
+            && updated.covered.remove(&peer)
+        {
+            marked = self.write_under(&mut state, &updated.render());
+            if marked.is_ok() {
+                state.sights.wrote(now);
+                state.marker = Some(updated);
+            }
+        }
+        drop(state);
+        self.say_mark(woke);
         let state = self.state.lock();
         let closed = self.stall_open.swap(false, Relaxed);
         drop(state);
@@ -1354,6 +1429,12 @@ impl CatchUp {
         if arrived.was_open && self.gated(arrived.now) {
             self.changes.send_modify(|n| *n += 1);
         }
+    }
+
+    /// The fanout of the sync loop and the retention of tombstones, which the level clear measures by. Until it is said the
+    /// retention is none, and no member that is away stops counting.
+    pub fn configure(&self, fanout: usize, retention: Duration) {
+        self.state.lock().sights.configure(fanout, retention);
     }
 
     /// Keep what a mark is remembered by: the proof, so that the same one again is not
@@ -1491,6 +1572,7 @@ impl CatchUp {
         // Nothing is owed a write once a marker is cleared.
         state.write_failed = false;
         state.reached.clear();
+        state.sights.end();
         state.warned = None;
         state.stall_warned = None;
         #[cfg(test)]
@@ -2305,9 +2387,6 @@ impl CatchUp {
         for peer in tick.reached {
             state.reached.insert(peer.node, (tick.now, peer.clone()));
         }
-        // A peer not heard from for ten waits has left; its entry would only stay.
-        let stale_after = self.wait.saturating_mul(10);
-        state.reached.retain(|_, (at, _)| tick.now.saturating_duration_since(*at) <= stale_after);
 
         // Every id seen since the marker was set: members, contacts and the
         // origins named in any reached vector.
@@ -2331,6 +2410,10 @@ impl CatchUp {
             }
             grown.seen.insert(id);
         }
+        grown.covered = state.sights.take(&grown, tick);
+        // A peer not heard from for ten waits has left; its entry would only stay (always >= `Sights::within`).
+        let stale_after = self.wait.saturating_mul(10);
+        state.reached.retain(|_, (at, _)| tick.now.saturating_duration_since(*at) <= stale_after);
         if grown != marker {
             // Rewritten only when it grew, and never over a file the operator
             // has just removed: recreating it would undo their clear.
@@ -2340,16 +2423,31 @@ impl CatchUp {
                 self.clear_under(state, false, true, "the operator (the file was deleted)");
                 return Decision::Cleared("operator");
             }
-            if let Err(e) = kimmy_storage::blocking(|| write_atomic(&self.path, &grown.render())) {
+            // While a mark write failed, the file on disk may hold a stronger reason than
+            // memory; skip rewriting from `evaluate` so we do not weaken it.
+            let wrote = if state.write_failed {
+                false
+            } else if let Err(e) =
+                kimmy_storage::blocking(|| write_atomic(&self.path, &grown.render()))
+            {
                 warn!(error = %e, "could not record the members seen in the catching-up marker");
-            }
+                false
+            } else {
+                state.sights.wrote(tick.now);
+                true
+            };
             if grown.overflowed && !marker.overflowed {
                 warn!(
                     cap = MAX_SEEN,
                     "more than the cap of members have been seen since the catching-up marker \
-                     was set; the mutual clear is refused, and the dominance clear and the \
-                     operator clear still work"
+                     was set; the mutual clear and the level clear are refused, and the dominance \
+                     clear and the operator clear still work"
                 );
+            }
+            // If the write did not reach disk, keep `marker.covered` on the held marker so lost
+            // coverage retries persistence on the next tick.
+            if !wrote {
+                grown.covered.clone_from(&marker.covered);
             }
             state.marker = Some(grown.clone());
         }
@@ -2482,12 +2580,20 @@ impl CatchUp {
             && !marker.overflowed
             && !tick.snapshot_pending
             && mutual_clear_holds(&marker, tick, &window, &state.reached, self.wait);
+        // The level clear, for a `snapshot` member only.
+        let level = (!dominance && !mutual)
+            .then(|| state.sights.level_with(&marker, &state.reached, tick, self.wait))
+            .flatten()
+            .map(|members| {
+                let members: Vec<String> = members.iter().map(ToString::to_string).collect();
+                format!("level with every member it knows of ({})", members.join(", "))
+            });
         let rule = if dominance {
             Some(("dominance", "dominance"))
         } else if mutual {
             Some(("the mutual clear", "mutual"))
         } else {
-            None
+            level.as_deref().map(|how| (how, "level"))
         };
         // And its rules for members that are level. Nothing without one.
         #[cfg(test)]
@@ -2627,7 +2733,7 @@ impl CatchUp {
                  with no counting peer reached, so it serves but expires, embeds and delivers \
                  nothing; delete the catching-up marker file to bring it back when the state is \
                  known to be fine (if seen_cap_overflowed, more than seen_cap members were seen \
-                 and the mutual clear is refused)"
+                 and the mutual clear and the level clear are refused)"
             );
         }
         Decision::Kept
@@ -2655,6 +2761,30 @@ impl CatchUp {
             }
         }
     }
+}
+
+/// The members of which `held` has writes, none of them younger than the retention, and that are not `there`.
+fn old_origins(
+    held: &VersionVector,
+    there: &BTreeSet<NodeId>,
+    retention: Duration,
+    wall_ms: u64,
+) -> BTreeSet<NodeId> {
+    let retention = u64::try_from(retention.as_millis()).unwrap_or(u64::MAX);
+    if retention == 0 {
+        return BTreeSet::new();
+    }
+    let mut newest: BTreeMap<NodeId, u64> = BTreeMap::new();
+    for (origin, hlc) in held.iter() {
+        let at = newest.entry(origin.node).or_default();
+        *at = hlc.wall_ms.max(*at);
+    }
+    newest
+        .into_iter()
+        .filter(|(id, at)| !there.contains(id) && at.saturating_add(retention) < wall_ms)
+        .map(|(id, _)| id)
+        .take(MAX_SEEN)
+        .collect()
 }
 
 /// The mutual clear's four conditions (R4.1) and `cluster.expected_members`, over
@@ -3126,6 +3256,7 @@ mod tests {
             expected_members: None,
             now,
             since: catchup.marks_seen(),
+            level: None,
         }
     }
 
@@ -6083,6 +6214,7 @@ mod tests {
             expected_members: None,
             now: Instant::now(),
             since,
+            level: None,
         })
     }
 

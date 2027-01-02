@@ -727,6 +727,7 @@ fn a_rule_would_hold(
         expected_members: None,
         now,
         since,
+        level: None,
     });
     assert_eq!(
         decision,

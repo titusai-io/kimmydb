@@ -489,6 +489,7 @@ async fn an_open_change_stream_is_closed_when_the_gate_closes_again() {
         expected_members: None,
         now,
         since: member.catch_up.marks_seen(),
+        level: None,
     });
     assert!(member.catch_up.gated(now), "premise: gated again");
 
@@ -675,6 +676,7 @@ fn into_owed_replay(catch_up: &CatchUp) -> kimmy_core::NodeId {
             expected_members: None,
             now,
             since: catch_up.marks_seen(),
+            level: None,
         });
         assert_eq!(decision, Decision::Kept, "{at} s");
     }
@@ -712,6 +714,7 @@ fn into_stalled_snapshot(catch_up: &CatchUp) -> kimmy_core::NodeId {
         expected_members: None,
         now: std::time::Instant::now(),
         since: catch_up.marks_seen(),
+        level: None,
     });
     a
 }
