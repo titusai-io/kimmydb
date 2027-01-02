@@ -4195,8 +4195,7 @@ where
             if let Some(facts) = &facts {
                 // Now, and not at the contact's end: the data that follows is of a member that says so (ADR-321).
                 if let Some(members) = &stalls.members {
-                    let word = facts.spent_lives;
-                    members.hear_spent_lives(their_node, word, Some(&servable), decoded_seq);
+                    members.hear_words(their_node, facts, Some(&servable), decoded_seq);
                 }
                 stalls.facts_read.push(FactsRead {
                     node: their_node,

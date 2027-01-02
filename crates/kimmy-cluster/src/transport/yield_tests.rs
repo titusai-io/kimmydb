@@ -463,7 +463,7 @@ async fn a_yield_over_loopback_tls_is_confirmed_by_the_next_request_and_not_the_
 /// member that has no answer yet takes what the peer shortened as one that drops them, and both hold one state.
 #[tokio::test]
 async fn a_word_on_spent_lives_acts_before_the_data_of_its_contact() {
-    use crate::spent_lives::{SpentLives, begin};
+    use crate::spent_lives::{Word, begin};
     use bson::doc;
 
     let (a_engine, _a) = engine();
@@ -474,7 +474,7 @@ async fn a_word_on_spent_lives_acts_before_the_data_of_its_contact() {
     let open = Members::default();
     open.set_facts_source(Arc::new(|| Facts {
         boot: vec![0xA; 16],
-        spent_lives: Some(SpentLives::Open),
+        spent_lives: Some(Word::Open),
         ..Facts::default()
     }));
     a_engine.drop_spent_lives(true);
@@ -505,10 +505,10 @@ async fn a_word_on_spent_lives_acts_before_the_data_of_its_contact() {
 /// `spent_lives_tests.rs`, over stores that stay empty.)
 #[tokio::test]
 async fn a_node_that_is_in_a_version_vector_and_was_not_met_is_waited_for() {
-    use crate::spent_lives::{SpentLives, begin};
+    use crate::spent_lives::{Word, begin};
     use bson::doc;
 
-    let undecided = || Facts { spent_lives: Some(SpentLives::Undecided), ..Facts::default() };
+    let undecided = || Facts { spent_lives: Some(Word::Undecided), ..Facts::default() };
     let said_by = |boot: u8| {
         let members = Members::default();
         members.set_facts_source(Arc::new(move || Facts { boot: vec![boot; 16], ..undecided() }));
@@ -538,6 +538,6 @@ async fn a_node_that_is_in_a_version_vector_and_was_not_met_is_waited_for() {
     assert!(q_engine.drops_spent_lives());
     p_engine.set_default_join_retention(Duration::from_millis(1));
     tokio::time::sleep(Duration::from_millis(20)).await;
-    p.members.weigh_spent_lives(None);
+    p.members.weigh_words();
     assert!(p_engine.drops_spent_lives());
 }

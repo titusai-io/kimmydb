@@ -8065,6 +8065,124 @@ pub(crate) mod tests {
         assert!(assembled.events[0].get("image").is_none(), "{}", assembled.events[0]);
     }
 
+    /// Neither a tokenless webhook nor a token-keeping webhook (even with `boundary: None`) is told of an expiry
+    /// where a write stands that the expiry had not seen (ADR-335), under both `field` and `document` merge policies:
+    /// a receiver would otherwise let go of a document that stands. Where nothing stands, the receiver is told of it.
+    #[test]
+    fn a_webhook_is_not_told_of_an_expiry_that_a_newer_write_outlived() {
+        use kimmy_storage::{Engine, SnapshotProgress};
+        for policy in [kimmy_core::MergePolicy::Field, kimmy_core::MergePolicy::Document] {
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let [a, b] = [0, 1].map(|n| Engine::open(&dirs[n].path().join("kimmy.redb")).unwrap());
+            a.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+            let by = vec![kimmy_core::IndexField::ascending("at")];
+            a.create_index_with(
+                "shop",
+                "orders",
+                by,
+                false,
+                Default::default(),
+                None,
+                Some(1),
+                None,
+            )
+            .unwrap();
+            let coll = a.get_collection("shop", "orders").unwrap();
+            let id = kimmy_core::DocId::Int64(1);
+            let order = |text: &str| {
+                bson::doc! { "_id": 1i64, "text": text, "at": bson::DateTime::from_millis(1_000) }
+            };
+            a.insert(&coll, order("v1")).unwrap();
+            let page = a.snapshot_page(None, None).unwrap();
+            b.apply_snapshot_page(a.node_id(), &mut SnapshotProgress::whole_database(), &page)
+                .unwrap();
+            let pause = || std::thread::sleep(Duration::from_millis(3));
+            pause();
+            b.replace(&coll, &id, order("v2"), false).unwrap();
+            pause();
+            a.name_expired_versions(true);
+            assert_eq!(a.expire_documents(&coll, &coll.indexes[0], 10_000_000).unwrap().deleted, 1);
+            let changes = |engine: &Engine| {
+                let mut entries = engine
+                    .read_oplog_from(kimmy_core::Hlc::ZERO, 100, kimmy_storage::WalkScope::Request)
+                    .unwrap();
+                entries.retain(|entry| entry.kind.is_document());
+                entries
+            };
+            let sent = |keeps_token: bool, entries: &[OplogEntry]| {
+                let job = Job {
+                    id: "wh_test".into(),
+                    url: "http://hook.example/".into(),
+                    secret: "s".into(),
+                    database: "shop".into(),
+                    collection: "orders".into(),
+                    collection_id: coll.id.0,
+                    operations: Vec::new(),
+                    filter: None,
+                    filter_apart: false,
+                    max_attempts: None,
+                    dead_letter_collection: None,
+                    semantic: None,
+                    shadow_id: None,
+                    keeps_token,
+                };
+                let frame = keeps_token.then_some(KeepingFrame { reserve: 0, boundary: None });
+                let memory = ExpressionMemory::default();
+                let out = assemble(
+                    &a,
+                    &job,
+                    entries,
+                    1_000_000,
+                    frame.as_ref(),
+                    Vec::new(),
+                    None,
+                    &memory,
+                )
+                .unwrap();
+                let kinds: Vec<String> = out
+                    .events
+                    .iter()
+                    .map(|event| event["operationType"].as_str().unwrap().to_owned())
+                    .collect();
+                (kinds, out.stamps.len(), out.passed_over)
+            };
+            let expiry = changes(&a).pop().unwrap();
+            assert_eq!(expiry.kind, OpKind::Delete, "{policy:?}: premise");
+            let told = (vec!["delete".to_owned()], 1, 0);
+            for keeps in [false, true] {
+                assert_eq!(
+                    sent(keeps, std::slice::from_ref(&expiry)),
+                    told,
+                    "{policy:?} keeps={keeps}: nothing stands, so it is told"
+                );
+            }
+
+            let unseen = changes(&b).pop().unwrap();
+            assert_eq!(unseen.kind, OpKind::Replace, "{policy:?}: premise");
+            a.apply_batch(std::slice::from_ref(&unseen)).unwrap();
+            let held =
+                a.get(&coll, &id).unwrap().expect("the write that the expiry had not seen stands");
+            assert_eq!(held.get_str("text").unwrap(), "v2", "{policy:?}");
+            // Oplog stamp order puts `unseen` before `expiry`: neither tokenless nor token-keeping
+            // webhooks may emit a trailing `delete`.
+            let batch = [unseen, expiry];
+            assert_eq!(
+                sent(false, &batch),
+                (vec!["replace".to_owned()], 2, 1),
+                "{policy:?} tokenless: expiry is covered and not told"
+            );
+            let (kinds, stamps, passed_over) = sent(true, &batch);
+            assert_eq!(stamps, 2, "{policy:?} keeping");
+            assert!(
+                !kinds.iter().any(|k| k == "delete"),
+                "{policy:?} keeping: no trailing delete, got {kinds:?}"
+            );
+            if policy == kimmy_core::MergePolicy::Document {
+                assert_eq!((kinds, passed_over), (vec!["replace".to_owned()], 1));
+            }
+        }
+    }
+
     /// A subscription that keeps a token is sent the lost image, one that keeps none is sent none, and one whose event alone would not
     /// fit its payload cap is sent it without the image: the same event, under one `eventId`.
     #[test]

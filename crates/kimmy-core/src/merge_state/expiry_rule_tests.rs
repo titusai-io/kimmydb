@@ -1274,3 +1274,344 @@ fn the_bytes_of_an_expired_document() {
         }
     }
 }
+
+// ---------------------------------------------------------------- what makes members the same again
+
+/// Who looks into the entry of an expiry for what a write that wakes a life lacks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Looks {
+    Nobody,
+    Maker,
+    Everybody,
+}
+
+/// What a cluster did in which every member heard all entries, those too that members sent.
+struct Heard {
+    ends: Vec<MergeState>,
+    /// How many entries each member sent.
+    sent: Vec<usize>,
+    /// How many of them it sent on an entry whose write each of its expiries had seen.
+    on_seen: usize,
+}
+
+/// What a member tells carries all it holds, nothing left out: whoever holds the same and takes it in tells nothing, whichever
+/// expiry is its own.
+fn causes_none(
+    seed: u64,
+    held: &MergeState,
+    told: &MergeState,
+    o: &JoinOptions,
+    entry: impl Fn(&MStamp) -> Option<MergeState>,
+) {
+    let same = rejoin(held, told, o, How::NeverLooks);
+    for k in 0..4 {
+        let found = |at: &MStamp| Ok::<_, std::convert::Infallible>(entry(at));
+        let Ok((took, gave)) = told.clone().with_what_was_left_out(&same, o, found);
+        let Ok(again) = same
+            .to_tell_after(&took, &gave, wid(k), o, |_| Ok::<_, std::convert::Infallible>(None));
+        assert_eq!(again, None, "seed {seed}: the maker of member {k}'s expiries");
+    }
+}
+
+/// Members, what they hold and have heard, and the entries there are.
+struct Cluster<'a> {
+    o: &'a JoinOptions,
+    looks: Looks,
+    sends: bool,
+    rng: Rng,
+    entries: Vec<Done>,
+    held: Vec<MergeState>,
+    /// The entries each one has, and those which what it holds covers.
+    logs: Vec<BTreeSet<usize>>,
+    heard: Vec<BTreeSet<usize>>,
+    /// Those that are still to come to it, in which order.
+    owed: Vec<Vec<usize>>,
+    sent: Vec<usize>,
+    busy: Vec<usize>,
+    seed: u64,
+    /// The entries sent on a write that every expiry of the sender had seen.
+    on_seen: usize,
+}
+
+impl Cluster<'_> {
+    /// The member `m` takes in the state `came`, and looks at its own entries for what that left out. Gives what it tells the
+    /// others then.
+    fn take(&mut self, m: usize, came: MergeState) -> Option<MergeState> {
+        let (entries, log) = (&self.entries, &self.logs[m]);
+        let of = |at: &MStamp| {
+            let of = log.iter().find(|i| entries[**i].at == *at);
+            Ok::<_, std::convert::Infallible>(of.map(|i| entries[*i].left.clone()))
+        };
+        let (everybody, maker) = (self.looks == Looks::Everybody, self.looks == Looks::Maker);
+        let entry = |at: &MStamp| match everybody || maker && at.writer == wid(m) {
+            true => of(at),
+            false => Ok(None),
+        };
+        let Ok((took, gave)) = came.with_what_was_left_out(&self.held[m], self.o, entry);
+        let Ok(tells) = self.held[m].to_tell_after(&took, &gave, wid(m), self.o, of);
+        self.held[m] = rejoin(&self.held[m], &took, self.o, How::NeverLooks);
+        tells.filter(|_| self.sends)
+    }
+
+    fn tell(&mut self, m: usize, mut left: MergeState) {
+        let newest = self.held[m].max_vv();
+        let at = MStamp { hlc: Hlc::new(newest.wall_ms + 1, 0), writer: wid(m) };
+        self.held[m].vv.insert(at.writer, at.hlc);
+        left.losses.clear();
+        left.vv.insert(at.writer, at.hlc);
+        // only a member that made an expiry sends
+        let mine = |d: &Done| d.op == Op::Expiry && d.at.writer == wid(m);
+        assert!(self.entries.iter().any(mine), "seed {}: member {m}", self.seed);
+        let i = self.entries.len();
+        self.entries.push(Done {
+            op: Op::Set("x"),
+            at,
+            value: 0,
+            saw: Vv::new(),
+            told: None,
+            left,
+        });
+        self.sent[m] += 1;
+        self.logs[m].insert(i);
+        self.heard[m].insert(i);
+        causes_none(self.seed, &self.held[m], &self.entries[i].left, self.o, |at| {
+            let of = self.logs[m].iter().find(|i| self.entries[**i].at == *at);
+            of.map(|i| self.entries[*i].left.clone())
+        });
+        for other in (0..self.held.len()).filter(|other| *other != m) {
+            let place = self.rng.below(self.owed[other].len() + 1);
+            self.owed[other].insert(place, i);
+            if !self.busy.contains(&other) {
+                self.busy.push(other);
+            }
+        }
+    }
+}
+
+/// `n` members hear all of it, each what others wrote in an order of its own; some of them take the state of another one on the way, and have no
+/// entry of what that covered.
+fn cluster(
+    seed: u64,
+    states: &[MergeState],
+    done: &[Done],
+    n: usize,
+    (looks, sends, pages): (Looks, bool, bool),
+    o: &JoinOptions,
+) -> Heard {
+    let mut rng = Rng(seed | 1 << 47);
+    let entries: Vec<Done> =
+        states.iter().filter_map(|s| done.iter().find(|d| d.left == *s)).cloned().collect();
+    let shuffled = |rng: &mut Rng, m: usize| {
+        let mut order: Vec<usize> = (0..m).collect();
+        (1..m).rev().for_each(|i| order.swap(i, rng.below(i + 1)));
+        order
+    };
+    // a member that wrote has what it wrote
+    let own = |m: usize| {
+        entries.iter().enumerate().filter(move |(_, d)| d.at.writer == wid(m)).map(|(i, _)| i)
+    };
+    let held = (0..n)
+        .map(|m| own(m).next_back().map(|i| entries[i].left.clone()).unwrap_or_default())
+        .collect();
+    let logs: Vec<BTreeSet<usize>> = (0..n).map(|m| own(m).collect()).collect();
+    let owed = (0..n).map(|_| shuffled(&mut rng, entries.len())).collect();
+    let (heard, sent, busy) = (logs.clone(), vec![0; n], (0..n).collect());
+    let mut all = Cluster {
+        o,
+        looks,
+        sends,
+        rng,
+        entries,
+        held,
+        logs,
+        heard,
+        owed,
+        sent,
+        busy,
+        seed,
+        on_seen: 0,
+    };
+    while !all.busy.is_empty() {
+        let at = all.rng.below(all.busy.len());
+        let m = all.busy[at];
+        if pages && all.rng.below(8) == 0 {
+            let from = all.rng.below(n);
+            let tells = all.take(m, all.held[from].clone());
+            let more = all.heard[from].clone();
+            all.heard[m].extend(&more);
+            if let Some(left) = tells {
+                all.tell(m, left);
+            }
+        }
+        let heard_of = all.heard[m].clone();
+        all.owed[m].retain(|i| !heard_of.contains(i));
+        let Some(i) = all.owed[m].pop() else {
+            all.busy.swap_remove(at);
+            continue;
+        };
+        let tells = all.take(m, all.entries[i].left.clone());
+        all.logs[m].insert(i);
+        all.heard[m].insert(i);
+        if let Some(left) = tells {
+            let mine = |d: &&Done| d.op == Op::Expiry && d.at.writer == wid(m);
+            let had_seen = |d: &Done| cov(&d.saw, &all.entries[i].at);
+            all.on_seen += usize::from(all.entries.iter().filter(mine).all(had_seen));
+            all.tell(m, left);
+        }
+    }
+    Heard { ends: all.held, sent: all.sent, on_seen: all.on_seen }
+}
+
+/// What `n` members did with each history that has an expiry: in how many of them they show different documents in the end, and
+/// how many entries they sent.
+fn healed(
+    n: usize,
+    of: impl Iterator<Item = u64>,
+    how: (Looks, bool, bool),
+) -> (usize, usize, usize) {
+    let (mut with, mut differ, mut sent, mut most) = (0, vec![], 0, vec![]);
+    let mut on_seen = 0;
+    for seed in of {
+        let o = opts(retention()).with_spent_lives_dropped(seed % 4 != 0);
+        let (states, done) = history(seed, 3 + (seed % 6) as usize, &o, Rule);
+        let expiries =
+            |m: usize| done.iter().filter(|d| d.op == Op::Expiry && d.at.writer == wid(m)).count();
+        if (0..4).all(|m| expiries(m) == 0) {
+            continue;
+        }
+        with += 1;
+        let heard = cluster(seed, &states, &done, n, how, &o);
+        let first = shown(&heard.ends[0], &o);
+        if heard.ends.iter().any(|s| shown(s, &o) != first) {
+            differ.push(seed);
+        }
+        sent += heard.sent.iter().sum::<usize>();
+        // each of those the maker sends is on a write that its expiry had not seen
+        if how.0 == Looks::Everybody {
+            assert_eq!(heard.on_seen, 0, "seed {seed}");
+        }
+        on_seen += heard.on_seen;
+        most.extend(
+            (0..n).filter(|m| heard.sent[*m] > expiries(*m)).map(|m| (seed, m, heard.sent[m])),
+        );
+    }
+    println!(
+        "{n} members, {how:?}: {with} histories, {} differ {differ:?}, {sent} entries sent, {on_seen} of them on a write that was seen, more than one for an expiry {most:?}",
+        differ.len()
+    );
+    (with, differ.len(), sent)
+}
+
+/// Whoever heard of everything shows the same document, without a repair that compares the documents of two members. Two things
+/// do that: a member looks into the entry of an expiry for what a write that wakes a life lacks, and the member that made the
+/// expiry sends it to those that have the document from a page. With one of them left out members stay apart.
+#[test]
+fn members_that_heard_of_everything_are_the_same_without_a_repair() {
+    for pages in [false, true] {
+        let (with, differ, sent) = healed(8, seeds(400), (Looks::Everybody, true, pages));
+        assert!(with > 200 && sent > 0);
+        assert_eq!(differ, 0, "pages {pages}");
+    }
+    let known = || {
+        [123, 250, 358, 562, 863, 1095, 1529, 1760, 2168, 2530, 2567, 2909, 9329, 12819].into_iter()
+    };
+    for pages in [false, true] {
+        assert!(healed(8, known(), (Looks::Nobody, false, pages)).1 > 0, "pages {pages}");
+        assert!(healed(8, known(), (Looks::Nobody, true, pages)).1 > 0, "pages {pages}");
+        assert!(healed(8, known(), (Looks::Maker, true, pages)).1 > 0, "pages {pages}");
+        assert_eq!(healed(8, known(), (Looks::Everybody, true, pages)).1, 0, "pages {pages}");
+    }
+    assert!(healed(8, known(), (Looks::Everybody, false, true)).1 > 0);
+}
+
+/// The seeds in 30,000 where members ended apart although each had heard of everything. In most of them one of them held an
+/// old version awake, by a write that had lost to one that the expiry saw and that it had not heard of, and took a page of a
+/// member that had left that version out: it stood again, for everybody once the repair had been there. In others a page
+/// brought the write for which a member looks into the entry of the expiry. In the last one only the order of the fields
+/// differed, without a page too.
+#[test]
+fn a_version_that_was_left_out_does_not_come_back_by_a_page() {
+    let by_pages = [
+        4715, 4889, 9165, 9699, 10659, 12437, 12873, 13439, 15201, 19103, 19889, 21784, 22421,
+        28059,
+    ];
+    let how = |pages| (Looks::Everybody, true, pages);
+    let (with, differ, _) = healed(8, by_pages.into_iter(), how(true));
+    assert_eq!((with, differ), (by_pages.len(), 0));
+    assert_eq!(healed(8, [28059].into_iter(), how(false)).1, 0);
+
+    // Here a member lacks a field and nobody can know it: the one that made the expiry had heard of the write while it held
+    // all of the version. The repair that compares two members ends it.
+    let o = opts(retention()).with_spent_lives_dropped(true);
+    let (states, done) = history(9335, 8, &o, Rule);
+    let mut ends = cluster(9335, &states, &done, 8, how(true), &o).ends;
+    let are_same = |ends: &[MergeState]| ends.iter().all(|s| shown(s, &o) == shown(&ends[0], &o));
+    assert!(!are_same(&ends), "premise");
+    for (a, b) in (0..8).flat_map(|a| (0..8).map(move |b| (a, b))) {
+        ends[a] = rejoin(&ends[a], &ends[b], &o, How::NeverLooks);
+    }
+    assert!(are_same(&ends));
+}
+
+/// However many members there are: one expiry and one write that it had not seen make one entry, sent by the member that made the
+/// expiry. It has made the document again before it hears of that write, so that it has left the ended one out.
+#[test]
+fn a_hundred_members_send_one_entry_for_an_expiry_and_a_write_it_did_not_see() {
+    let o = opts(retention());
+    for seed in seeds(20) {
+        let mut value = 0;
+        let mut did = |m, held: &MergeState, op| {
+            value += 1;
+            write(m, held, op, value, 0, &o, Rule).unwrap()
+        };
+        let (made, insert) = did(0, &MergeState::default(), Op::Insert);
+        let (updated, update) = did(1, &made, Op::Set("only"));
+        let (gone, expiry) = did(2, &updated, Op::Expiry);
+        let (_, remade) = did(2, &gone, Op::Insert);
+        let (_, unseen) = did(3, &made, Op::Set("x"));
+        let done = [insert, update, expiry, remade, unseen];
+        let states: Vec<MergeState> = done.iter().map(|d| d.left.clone()).collect();
+        let heard = cluster(seed, &states, &done, 100, (Looks::Everybody, true, false), &o);
+        let first = shown(&heard.ends[0], &o);
+        assert!(first.is_some(), "premise: the document made again stands");
+        assert!(heard.ends.iter().all(|s| shown(s, &o) == first), "seed {seed}");
+        assert_eq!((heard.sent[2], heard.sent.iter().sum::<usize>()), (1, 1), "seed {seed}");
+    }
+    let (_, differ, _) = healed(100, seeds(20), (Looks::Everybody, true, true));
+    assert_eq!(differ, 0);
+}
+
+/// However many members there are, only the one that made the expiry sends anything, and that once: also where each of the others
+/// has woken the document from a page, without an update that the expiry had seen, and writes to it.
+#[test]
+fn a_hundred_members_that_woke_the_document_send_one_entry_between_them() {
+    let o = opts(retention());
+    let (mut with, mut told) = (0, 0);
+    for seed in seeds(4) {
+        let mut value = 0;
+        let mut did = |m, held: &MergeState, op| {
+            value += 1;
+            write(m, held, op, value, 0, &o, Rule).unwrap()
+        };
+        let (made, insert) = did(4, &MergeState::default(), Op::Insert);
+        let (updated, update) = did(0, &made, Op::Set("only"));
+        let (gone, expiry) = did(1, &updated, Op::Expiry);
+        let (again, remade) = did(2, &gone, Op::Insert);
+        let (_, unseen) = did(3, &made, Op::Set("x"));
+        let woken = rejoin(&again, &unseen.left, &o, How::NeverLooks);
+        assert!(shown(&woken, &o) != shown(&rejoin(&woken, &gone, &o, How::NeverLooks), &o));
+        let mut done = vec![insert, update, expiry, remade, unseen];
+        done.extend((5..100).map(|m| did(m, &woken, Op::Set("x")).1));
+        let states: Vec<MergeState> = done.iter().map(|d| d.left.clone()).collect();
+        let heard = cluster(seed, &states, &done, 100, (Looks::Everybody, true, false), &o);
+        let first = shown(&heard.ends[0], &o);
+        assert!(heard.ends.iter().all(|s| shown(s, &o) == first), "seed {seed}");
+        assert_eq!(heard.sent.iter().sum::<usize>(), heard.sent[1]);
+        assert!(heard.sent[1] <= 1, "seed {seed}: {}", heard.sent[1]);
+        told += heard.sent[1];
+        with += 1;
+    }
+    assert!(told > with / 2, "{told} of {with}");
+    let (_, differ, _) = healed(100, seeds(4), (Looks::Everybody, true, true));
+    assert_eq!(differ, 0);
+}

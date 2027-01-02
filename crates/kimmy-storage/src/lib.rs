@@ -519,6 +519,9 @@ mod expiry_form_tests;
 mod expiry_reader_tests;
 
 #[cfg(test)]
+mod expired_versions_tests;
+
+#[cfg(test)]
 mod sweep_tombstone_tests;
 
 #[cfg(test)]

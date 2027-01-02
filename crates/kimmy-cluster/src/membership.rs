@@ -42,6 +42,7 @@ use crate::facts::{
     next_decoded_seq,
 };
 use crate::protocol;
+use crate::spent_lives::About;
 pub use incarnation::IncarnationFile;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -199,6 +200,8 @@ struct MembersInner {
     discovered_peer_addrs: RwLock<BTreeSet<SocketAddr>>,
     /// What the members say of the spent lives of merge states, and this one's answer (ADR-321).
     spent_lives: crate::spent_lives::Agreement,
+    /// The same of the version that an expiry ended (ADR-335).
+    expired_versions: crate::spent_lives::Agreement,
     /// This node's advertise address, excluded from `discovered_peer_addrs` and `cluster_size`.
     own_advertise_addr: RwLock<Option<SocketAddr>>,
     /// Each address's generation: the value of `next` when it was last
@@ -434,7 +437,9 @@ impl Members {
             // Evict any stale old IP for this NodeId (e.g. K8s pod reschedule) before inserting.
             known.retain(|a, n| *n != node || *a == addr);
             known.insert(addr, node);
-            self.0.spent_lives.retain(|n| known.values().any(|known| known == n));
+            for agreement in [&self.0.spent_lives, &self.0.expired_versions] {
+                agreement.retain(|n| known.values().any(|known| known == n));
+            }
         }
         self.live_changed_now();
         self.0.up_since.lock().entry(node).or_insert_with(Instant::now);
@@ -443,7 +448,7 @@ impl Members {
         // (the contact can win the race) is the peer's, and a peer SWIM declared
         // down had its block dropped then, in `remove`.
         drop(table);
-        self.weigh_spent_lives(None);
+        self.weigh_words();
     }
 
     /// Record this node's own advertise address so majority-visibility math never counts self
@@ -470,7 +475,7 @@ impl Members {
         let advertise = *self.0.own_advertise_addr.read();
         let mut discovered = self.0.discovered_peer_addrs.write();
         if sources.iter().all(|s| matches!(s, crate::discovery::SeedSource::Static(_))) {
-            self.0.spent_lives.seeds_are_known();
+            self.seeds_are_known();
         }
         for source in sources {
             if let crate::discovery::SeedSource::Static(addrs) = source {
@@ -494,22 +499,30 @@ impl Members {
         let mut discovered = self.0.discovered_peer_addrs.write();
         discovered.clear();
         for addr in addrs {
-            self.0.spent_lives.seeds_are_known();
+            self.seeds_are_known();
             if own != Some(addr) && !self_addrs.contains(&addr) {
                 discovered.insert(addr);
             }
         }
     }
 
-    /// What the members say of the spent lives of merge states (ADR-321).
-    pub(crate) fn agreement(&self) -> &crate::spent_lives::Agreement {
-        &self.0.spent_lives
+    fn seeds_are_known(&self) {
+        self.0.spent_lives.seeds_are_known();
+        self.0.expired_versions.seeds_are_known();
     }
 
-    /// Put `word` on this member's blocks from now ([`LocalFacts::set_spent_lives`]).
-    pub(crate) fn say_spent_lives(&self, word: crate::spent_lives::SpentLives) {
+    /// What the members say of one of the things they agree on.
+    pub(crate) fn agreement(&self, about: About) -> &crate::spent_lives::Agreement {
+        match about {
+            About::SpentLives => &self.0.spent_lives,
+            About::ExpiredVersions => &self.0.expired_versions,
+        }
+    }
+
+    /// Put `word` on this member's blocks from now ([`LocalFacts::set_word`]).
+    pub(crate) fn say(&self, about: About, word: crate::spent_lives::Word) {
         if let Some(local) = self.0.local.get() {
-            local.set_spent_lives(word);
+            local.set_word(about, word);
         }
     }
 
@@ -582,7 +595,7 @@ impl Members {
         }
         self.publish(&table);
         drop(table);
-        self.weigh_spent_lives(None);
+        self.weigh_words();
     }
 
     /// A block from `peer` did not decode and was treated as none. Says so, once
@@ -949,7 +962,7 @@ impl Members {
         decoded_seq: u64,
         now: Instant,
     ) -> bool {
-        self.hear_spent_lives(node, facts.spent_lives, None, decoded_seq);
+        self.hear_words(node, &facts, None, decoded_seq);
         let mut table = self.0.peer_facts.write();
         let floor = table.floor.max(table.dropped.get(&node).map_or(0, |(seq, _)| *seq));
         if decoded_seq <= floor {

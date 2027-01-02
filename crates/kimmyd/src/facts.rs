@@ -4,7 +4,7 @@
 use std::sync::{Arc, Weak};
 
 use kimmy_cluster::catchup::CatchUp;
-use kimmy_cluster::{Facts, FactsSource, SpentLives, TtlHeld};
+use kimmy_cluster::{Facts, FactsSource, TtlHeld, Word};
 use kimmy_storage::{CollectionMeta, Engine, ttl_indexes};
 
 /// The block, read from the store's schema and the configuration. `boot` is
@@ -52,11 +52,9 @@ pub fn source(
         // Until this member follows what the others say, its word is the one it stopped with (ADR-321): a block without
         // one would be one of a build that cannot drop spent lives.
         if let Some(engine) = engine.upgrade() {
-            block.spent_lives = Some(if engine.drops_spent_lives() {
-                SpentLives::Open
-            } else {
-                SpentLives::Undecided
-            });
+            let word = |open: bool| Some(if open { Word::Open } else { Word::Undecided });
+            block.spent_lives = word(engine.drops_spent_lives());
+            block.expired_versions = word(engine.names_expired_versions());
         }
         // What the yield evaluator last decided, and the TTL list it needs
         // (ADR-213): read from atomics, never from the store.

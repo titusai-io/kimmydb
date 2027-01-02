@@ -26,6 +26,8 @@ use kimmy_core::{CollectionId, NodeId};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::spent_lives::{About, Word};
+
 /// The most collections one block names. A member holding TTL indexes on more
 /// says so in [`Facts::ttl_truncated`], and a collection missing from a
 /// truncated list is *not known* to be held, so it does not make its member a
@@ -239,7 +241,33 @@ pub struct Facts {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::spent_lives::lenient"
     )]
-    pub spent_lives: Option<crate::spent_lives::SpentLives>,
+    pub spent_lives: Option<Word>,
+    /// What the member says of the version that an expiry ended (ADR-335), as [`Self::spent_lives`]. `None` from a build
+    /// before 0.77.0, which loses it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::spent_lives::lenient"
+    )]
+    pub expired_versions: Option<Word>,
+}
+
+impl Facts {
+    /// The word about one of the things the members agree on.
+    pub(crate) fn word(&self, about: About) -> Option<Word> {
+        match about {
+            About::SpentLives => self.spent_lives,
+            About::ExpiredVersions => self.expired_versions,
+        }
+    }
+
+    fn with_word(mut self, about: About, word: Option<Word>) -> Self {
+        match about {
+            About::SpentLives => self.spent_lives = word,
+            About::ExpiredVersions => self.expired_versions = word,
+        }
+        self
+    }
 }
 
 /// One value per class of owned work.
@@ -469,8 +497,8 @@ struct LocalState {
     /// The incarnation every block published from now carries
     /// ([`Facts::incarnation`]).
     incarnation: Option<u64>,
-    /// The word every block published from now carries ([`Facts::spent_lives`]); before there is one, the source's.
-    spent_lives: Option<crate::spent_lives::SpentLives>,
+    /// The words every block published from now carries ([`Facts::word`]); before there is one, the source's.
+    words: [(About, Option<Word>); 2],
 }
 
 /// The longest a cached block is reused.
@@ -489,7 +517,7 @@ impl Default for LocalFacts {
                 yield_gen: PerClass::all(None),
                 echoed: BTreeMap::new(),
                 incarnation: None,
-                spent_lives: None,
+                words: About::ALL.map(|about| (about, None)),
             }),
         }
     }
@@ -536,11 +564,11 @@ impl LocalFacts {
         {
             state.published_ticket = ticket;
             state.built = Some(now);
-            let fresh = Facts {
-                incarnation: state.incarnation,
-                spent_lives: state.spent_lives.or(fresh.spent_lives),
-                ..fresh
-            };
+            let fresh = Facts { incarnation: state.incarnation, ..fresh };
+            let fresh = state.words.iter().fold(fresh, |fresh, (about, word)| {
+                let word = word.or(fresh.word(*about));
+                fresh.with_word(*about, word)
+            });
             if *state.current != fresh || state.generation == 0 {
                 let generation = state.generation + 1;
                 for class in OwnerClass::ALL {
@@ -582,11 +610,15 @@ impl LocalFacts {
 
     /// Put `word` on this member's block from now, as [`Self::set_incarnation`] does (ADR-321): a peer that takes this
     /// member's data in the contact after hears it first.
-    pub(crate) fn set_spent_lives(&self, word: crate::spent_lives::SpentLives) {
+    pub(crate) fn set_word(&self, about: About, word: Word) {
         let mut state = self.state.lock();
-        state.spent_lives = Some(word);
-        if state.generation > 0 && state.current.spent_lives != Some(word) {
-            let block = Facts { spent_lives: Some(word), ..(*state.current).clone() };
+        state
+            .words
+            .iter_mut()
+            .filter(|(of, _)| *of == about)
+            .for_each(|(_, held)| *held = Some(word));
+        if state.generation > 0 && state.current.word(about) != Some(word) {
+            let block = (*state.current).clone().with_word(about, Some(word));
             state.current = Arc::new(block);
             state.generation += 1;
         }

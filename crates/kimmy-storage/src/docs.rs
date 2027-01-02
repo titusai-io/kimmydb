@@ -502,35 +502,81 @@ impl Engine {
     /// the answer it had when it stopped, and not beside the others with another one. It takes the writer, so it is
     /// called from outside a contact.
     pub fn persist_drops_spent_lives(&self) -> Result<()> {
-        use std::sync::atomic::Ordering::Relaxed;
         let on = self.drops_spent_lives();
-        if self.spent_lives_written.load(Relaxed) == on {
+        self.persist_agreed(tables::META_SPENT_LIVES_DROPPED, on, &self.spent_lives_written)
+    }
+
+    /// Load that answer at the end of an open.
+    pub(crate) fn load_drops_spent_lives(&self) -> Result<()> {
+        if self.load_agreed(tables::META_SPENT_LIVES_DROPPED, &self.spent_lives_written)? {
+            self.drop_spent_lives(true);
+        }
+        Ok(())
+    }
+
+    /// Write the version that an expiry ended from now on, or do not (ADR-335). The daemon says so while every member it
+    /// knows of says that it can read it. Kept until this is called.
+    ///
+    /// The merge relies on it: once an expiry names its version, no member of 0.76.0, which would drop what the expiry did
+    /// not see, is there.
+    pub fn name_expired_versions(&self, on: bool) {
+        self.expired_versions_named.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether this member writes the version that an expiry ended ([`Self::name_expired_versions`]).
+    pub fn names_expired_versions(&self) -> bool {
+        self.expired_versions_named.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// [`Self::persist_drops_spent_lives`] for that answer.
+    pub fn persist_names_expired_versions(&self) -> Result<()> {
+        let on = self.names_expired_versions();
+        self.persist_agreed(tables::META_EXPIRED_VERSIONS, on, &self.expired_versions_written)
+    }
+
+    pub(crate) fn load_names_expired_versions(&self) -> Result<()> {
+        if self.load_agreed(tables::META_EXPIRED_VERSIONS, &self.expired_versions_written)? {
+            self.name_expired_versions(true);
+        }
+        Ok(())
+    }
+
+    /// Keep what the members agreed on in the row `key`: this store's own epoch where it is on, no row where it is off.
+    /// `written` says what the row says already.
+    fn persist_agreed(
+        &self,
+        key: &str,
+        on: bool,
+        written: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if written.load(Relaxed) == on {
             return Ok(());
         }
         let txn = self.begin_write(WriterHolder::Ddl)?;
         {
             let mut meta = txn.open_table(tables::META)?;
             if on {
-                meta.insert(tables::META_SPENT_LIVES_DROPPED, self.epoch().0.as_slice())?;
+                meta.insert(key, self.epoch().0.as_slice())?;
             } else {
-                meta.remove(tables::META_SPENT_LIVES_DROPPED)?;
+                meta.remove(key)?;
             }
         }
         txn.commit()?;
-        self.spent_lives_written.store(on, Relaxed);
+        written.store(on, Relaxed);
         Ok(())
     }
 
-    /// Load that answer at the end of an open: in force only when the row names this store's own epoch.
-    pub(crate) fn load_drops_spent_lives(&self) -> Result<()> {
+    /// Read that row: in force only when it names this store's own epoch.
+    fn load_agreed(&self, key: &str, written: &std::sync::atomic::AtomicBool) -> Result<bool> {
         let txn = self.db().begin_read()?;
         let meta = txn.open_table(tables::META)?;
-        let held = meta.get(tables::META_SPENT_LIVES_DROPPED)?.map(|v| v.value().to_vec());
-        if held.as_deref() == Some(self.epoch().0.as_slice()) {
-            self.drop_spent_lives(true);
-            self.spent_lives_written.store(true, std::sync::atomic::Ordering::Relaxed);
+        let held = meta.get(key)?.map(|v| v.value().to_vec());
+        let on = held.as_deref() == Some(self.epoch().0.as_slice());
+        if on {
+            written.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(())
+        Ok(on)
     }
 
     // -----------------------------------------------------------------------
@@ -2239,7 +2285,8 @@ impl Engine {
             txn.abort()?;
             return Ok(Deleted::CollectionGone);
         }
-        match self.delete_in_txn(&txn, coll, id, expected_state, guard) {
+        let expiry = holder == WriterHolder::Expiry && self.names_expired_versions();
+        match self.delete_in_txn_as(&txn, coll, id, expected_state, expiry, guard) {
             Ok(Some(entry)) => {
                 txn.commit()?;
                 let version = version_of_entry(&entry);
@@ -2298,6 +2345,20 @@ impl Engine {
         expected_state: Option<kimmy_core::StateHash>,
         guard: impl Fn(Stamp, &Document) -> Result<bool>,
     ) -> Result<Option<OplogEntry>> {
+        self.delete_in_txn_as(txn, coll, id, expected_state, false, guard)
+    }
+
+    /// [`Self::delete_in_txn`], or an `expiry`, which names the version that it ends (ADR-335): a newer one that is on its way
+    /// here stands above it.
+    fn delete_in_txn_as(
+        &self,
+        txn: &WriteTxn<'_>,
+        coll: &CollectionMeta,
+        id: &DocId,
+        expected_state: Option<kimmy_core::StateHash>,
+        expiry: bool,
+        guard: impl Fn(Stamp, &Document) -> Result<bool>,
+    ) -> Result<Option<OplogEntry>> {
         let key = doc_key(id)?;
 
         let field = coll.merge_policy == MergePolicy::Field;
@@ -2317,7 +2378,10 @@ impl Engine {
                         return Err(StorageError::Stale { current: Some(record.stamp) });
                     }
                     let state = if field && record.is_live() {
-                        Some(field_write::load_to_delete(record.meta.as_deref())?)
+                        let meta = record.meta.as_deref();
+                        let load =
+                            if expiry { field_write::load } else { field_write::load_to_delete };
+                        Some(load(meta)?)
                     } else {
                         None
                     };
@@ -2336,15 +2400,19 @@ impl Engine {
             // declines, is not an event and does not tick the clock.
             let (stamp, meta) = match state {
                 Some(state) => {
-                    let image = field_write::delete(self.field_writer(coll)?, state, &mut || {
-                        self.next_stamp()
-                    })?
-                    .ok_or_else(|| {
-                        StorageError::Corrupt("a live field document has no life to delete".into())
-                    })?;
+                    let end = if expiry { field_write::expire } else { field_write::delete };
+                    let image = end(self.field_writer(coll)?, state, &mut || self.next_stamp())?
+                        .ok_or_else(|| {
+                            StorageError::Corrupt(
+                                "a live field document has no life to delete".into(),
+                            )
+                        })?;
                     (image.stamp.expect("a delete mints a stamp"), Some(image.meta))
                 }
-                None => (self.next_stamp(), None),
+                None => {
+                    let stamp = self.next_stamp();
+                    (stamp, expiry.then(|| kimmy_core::Place::meta(stamp, current)))
+                }
             };
             // A tombstone keeps the `_id` and nothing else of the document.
             let mut tombstone = DocRecord::tombstone_of(stamp, id);
@@ -2373,6 +2441,10 @@ impl Engine {
             meta,
         };
         append_oplog(txn, &entry)?;
+        // No marker ends the vectors of what expired: a marker names lives, and these can come back.
+        if expiry && field && coll.vector.is_some() {
+            self.end_the_set_of_lives_ended_without_a_delete_in(txn, coll, id)?;
+        }
 
         Ok(Some(entry))
     }
@@ -3375,6 +3447,9 @@ impl Engine {
         crate::ended_marks::floor_for(txn, coll)
     }
 
+    /// Apply an entry or a state of a `field` collection. Where this member made an expiry of the document and `entry` shows that
+    /// others may lack a part of what woke again, it tells them in an entry of its own, after the one that brought it (ADR-335):
+    /// the state as it holds it, taken here as it is taken there.
     #[allow(clippy::too_many_arguments)]
     fn apply_field_over(
         &self,
@@ -3385,6 +3460,51 @@ impl Engine {
         key: Vec<u8>,
         id: Option<DocId>,
         position: Position,
+    ) -> Result<RemoteApplied> {
+        let mut to_tell = None;
+        let doc_id = entry.doc_id.clone();
+        let applied = self.join_field_over(
+            tables,
+            coll,
+            entry,
+            fresh,
+            key.clone(),
+            id,
+            position,
+            &mut to_tell,
+        )?;
+        let (Some(state), Some(id)) = (to_tell, doc_id) else { return Ok(applied) };
+        let stamp = self.next_stamp();
+        let own =
+            field_write::told(self.field_writer(coll)?, state, stamp)?.map(|image| OplogEntry {
+                stamp,
+                kind: if image.alive { OpKind::Replace } else { OpKind::Delete },
+                collection: coll.id,
+                doc_id: Some(id.clone()),
+                body: image.alive.then_some(image.body),
+                meta: Some(image.meta),
+            });
+        let Some(own) = own else { return Ok(applied) };
+        let at = Position::Raise;
+        self.join_field_over(tables, coll, &own, None, key, Some(id), at, &mut None)?;
+        Ok(match applied {
+            // (a page that says so of all it brings is not committed)
+            RemoteApplied::Superseded { released } => RemoteApplied::Written { released },
+            applied => applied,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn join_field_over(
+        &self,
+        tables: &mut ReplicatedTables<'_, '_>,
+        coll: &CollectionMeta,
+        entry: &OplogEntry,
+        fresh: Option<FreshInsert>,
+        key: Vec<u8>,
+        id: Option<DocId>,
+        position: Position,
+        to_tell: &mut Option<kimmy_core::merge_state::MergeState>,
     ) -> Result<RemoteApplied> {
         let txn = tables.txn();
         let id = match (fresh, id) {
@@ -3478,15 +3598,20 @@ impl Engine {
             let writer = self.field_writer(coll)?;
             // (a state that a page or a repair brings too: the entries it covers never come here)
             if let Some(held) = &prior {
-                (other, _) = other.with_what_was_left_out(held, &writer.options(), |expiry| {
-                    let entry = tables.entry(&crate::vector_source::life_stamp(*expiry))?;
+                let mut state_of = |at: &kimmy_core::merge_state::MStamp| {
+                    let entry = tables.entry(&crate::vector_source::life_stamp(*at))?;
                     let Some(entry) = entry else { return Ok(None) };
                     let mut state = field_write::load(entry.meta.as_deref())?;
                     if let Some(floor) = floor {
                         state.drop_at_or_below(floor.cut());
                     }
                     Ok::<_, StorageError>(Some(state))
-                })?;
+                };
+                let options = writer.options();
+                let gave;
+                (other, gave) = other.with_what_was_left_out(held, &options, &mut state_of)?;
+                *to_tell =
+                    held.to_tell_after(&other, &gave, self.field_writer_id(), &options, state_of)?;
             }
             let stored = existing.as_ref().and_then(|record| record.meta.as_deref());
             let joined = field_write::join(writer, stored, prior, other)?;

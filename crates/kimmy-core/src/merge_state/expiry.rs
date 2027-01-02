@@ -22,7 +22,7 @@ use std::sync::LazyLock;
 use super::join::{JoinOptions, LossCounts, join_into, join_writes};
 use super::ord::{FieldOrd, OrdAt};
 use super::state::{Life, LifeKind, MergeState, Vv, cov};
-use super::types::{LossKey, MStamp, Path};
+use super::types::{LossKey, MStamp, Path, WriterId};
 use crate::hlc::Hlc;
 
 /// The expiries of a state: the stamp of each and what its member had seen.
@@ -296,7 +296,8 @@ impl MergeState {
     /// `self` with what `held` has left out of the lives that `self` wakes in it: what `held` is to take in instead. `entry`
     /// gives the state of the entry at a stamp, if it is held.
     ///
-    /// Also the expiries whose entries had something that `self` lacked.
+    /// Also the expiries whose entries had something that `self` lacked. A member without the entry, which has the document
+    /// from a page, cannot know of it: the member that made the expiry sends it ([`MergeState::to_tell_after`]).
     pub fn with_what_was_left_out<E>(
         mut self,
         held: &MergeState,
@@ -322,6 +323,17 @@ impl MergeState {
         Ok((self, gave))
     }
 
+    /// Whether this state, which has taken in `other`, holds what `other` left out: an update that an expiry had seen, and `other`
+    /// too, of a life that stands. Who has heard of `other` first can lack it for good. A cell of the creation of a life is no
+    /// update: whoever wakes the life holds all of its creation.
+    pub fn holds_what_was_left_out_of(&self, other: &MergeState) -> bool {
+        let Some(seen) = self.expired() else { return false };
+        let standing: BTreeSet<MStamp> = self.alive_lives().collect();
+        self.has_newer_cells(other, |life, stamp| {
+            stamp != life && cov(&seen, stamp) && cov(&other.vv, stamp) && standing.contains(life)
+        })
+    }
+
     /// Whether this state has a cell that is newer than the one of `other`, among those `asked` for by life and stamp. The cells
     /// of a creation do not count where `other` has the creation.
     fn has_newer_cells(
@@ -343,6 +355,52 @@ impl MergeState {
             || self.ords.iter().any(|(k, entry)| {
                 floor(entry).is_some_and(|at| newer(&k.0, at, other.ords.get(k).and_then(floor)))
             })
+    }
+
+    /// What the member `me` tells the others in an entry of its own when it holds this state and takes in `came`: the join of the
+    /// two, with nothing left out only because it is asleep. `None` where there is nothing to tell, which is nearly always.
+    ///
+    /// Only the member that made an expiry does it, for one of two reasons. The entry of the expiry had something of a life that
+    /// `came` wakes (`gave` names it, [`MergeState::with_what_was_left_out`]): a member that has the document from a page has not
+    /// that entry. Or this state holds an update that `came` has left out: who heard `came` first lacks it. For the second
+    /// one it looks at its own newest entry of the document first, which `last` gives: that may be on its way there already.
+    pub fn to_tell_after<E>(
+        &self,
+        came: &MergeState,
+        gave: &BTreeSet<MStamp>,
+        me: WriterId,
+        o: &JoinOptions,
+        last: impl FnOnce(&MStamp) -> Result<Option<MergeState>, E>,
+    ) -> Result<Option<MergeState>, E> {
+        if gave.iter().any(|at| at.writer == me) {
+            return Ok(Some(self.clone().joined_whole(came, o)));
+        }
+        let made_one = self.expiries().any(|(at, _)| at.writer == me);
+        if !made_one || !self.holds_what_was_left_out_of(came) {
+            return Ok(None);
+        }
+        let whole = self.clone().joined_whole(came, o);
+        if !whole.holds_what_was_left_out_of(came) {
+            return Ok(None);
+        }
+        if let Some(hlc) = self.vv.get(&me) {
+            let at = MStamp { hlc: *hlc, writer: me };
+            if !cov(&came.vv, &at)
+                && let Some(mut last) = last(&at)?
+            {
+                last.vv = whole.vv.clone();
+                if !whole.holds_what_was_left_out_of(&last) {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(whole))
+    }
+
+    /// The join of two states that leaves out nothing only because it is asleep: what one member sends to those that may lack a part of it.
+    /// Each takes it as it takes any state, and leaves out what it need not keep.
+    fn joined_whole(self, other: &MergeState, o: &JoinOptions) -> MergeState {
+        join_expiries(self, Cow::Borrowed(other), o, false).0
     }
 
     /// Take the expiries out of the deletes.
@@ -450,9 +508,18 @@ impl MergeState {
 
 /// The join of two states of which one at least holds an expiry.
 pub(super) fn join_with_expiries(
+    out: MergeState,
+    t: Cow<'_, MergeState>,
+    o: &JoinOptions,
+) -> (MergeState, BTreeSet<LossKey>, LossCounts) {
+    join_expiries(out, t, o, true)
+}
+
+fn join_expiries(
     mut out: MergeState,
     t: Cow<'_, MergeState>,
     o: &JoinOptions,
+    settles: bool,
 ) -> (MergeState, BTreeSet<LossKey>, LossCounts) {
     let mut t = t.into_owned();
     let (mut expiries, more) = (out.take_expiries(), t.take_expiries());
@@ -481,7 +548,9 @@ pub(super) fn join_with_expiries(
     expiries.retain(|at, _| at.hlc >= horizon);
     let asleep = asleep_under(&expiries, &newest, &[&out]);
     out.drop_lives(&was.difference(&asleep.0).copied().collect());
-    out.settle(&asleep, &newest, &expiries);
+    if settles {
+        out.settle(&asleep, &newest, &expiries);
+    }
     out.deletes.extend(expiries);
     (out, fresh, counts)
 }

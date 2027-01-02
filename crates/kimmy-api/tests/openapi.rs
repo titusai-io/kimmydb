@@ -2363,7 +2363,7 @@ async fn topology_reports_what_each_node_yields_and_matches_its_schema() {
         modern,
         Facts {
             boot: vec![1; 16],
-            spent_lives: Some(kimmy_cluster::SpentLives::Undecided),
+            spent_lives: Some(kimmy_cluster::Word::Undecided),
             yielding: Yielding { webhooks: true, ..Yielding::default() },
             class_state: Some(PerClass {
                 ttl: ClassState::Ok,

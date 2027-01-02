@@ -305,6 +305,24 @@ pub(crate) fn join(
     Ok(Joined { meta, body, alive, changed, fresh, loss_counts })
 }
 
+/// What a member tells the others of a document in an entry of its own, written at `stamp` (ADR-335): `state` as it stands.
+/// `None` where it is too large to be sent as one.
+pub(crate) fn told(
+    writer: impl Into<FieldWriter>,
+    mut state: MergeState,
+    stamp: Stamp,
+) -> Result<Option<Image>> {
+    let writer = writer.into();
+    let at = m_stamp(stamp);
+    state.vv.insert(at.writer, at.hlc);
+    let (alive, body) = rendered(&state, &writer.options())?;
+    let meta = state.encode_compact();
+    Ok(match writer.admitted(&meta, &body) {
+        Ok(()) => Some(Image { meta, body, alive, stamp: Some(stamp), hash: None }),
+        Err(_) => None,
+    })
+}
+
 /// The newest write `state` has seen.
 fn newest(state: &MergeState) -> Hlc {
     state.vv.values().copied().max().unwrap_or(Hlc::ZERO)
@@ -799,6 +817,15 @@ pub(crate) fn delete(
     mint: &mut dyn FnMut() -> Stamp,
 ) -> Result<Option<Image>> {
     write(writer, Some(prior), mint, |w, stamp| w.write_delete_stamped(stamp))
+}
+
+/// A delete by age (ADR-335): it ends what `prior` has seen and nothing else. `None` when no life is alive.
+pub(crate) fn expire(
+    writer: impl Into<FieldWriter>,
+    prior: MergeState,
+    mint: &mut dyn FnMut() -> Stamp,
+) -> Result<Option<Image>> {
+    write(writer, Some(prior), mint, |w, stamp| w.write_expiry_stamped(stamp))
 }
 
 #[cfg(test)]

@@ -443,6 +443,10 @@ pub const META_MET_PEER: &str = "met_peer";
 /// A build before 0.76.0 neither reads nor removes it.
 pub const META_SPENT_LIVES_DROPPED: &str = "spent_lives_dropped";
 
+/// Whether this member writes the version that an expiry ended (ADR-335), in the form of [`META_SPENT_LIVES_DROPPED`]: the
+/// 18-byte epoch of the store where it does, and no row where it does not.
+pub const META_EXPIRED_VERSIONS: &str = "expired_versions";
+
 /// The epoch a store was founded with (ADR-274): the 18-byte epoch minted by the open that also
 /// generated the node id, written in that transaction. In force only when it is the store's own
 /// epoch. A restore does not carry it, and a rewind leaves it naming the epoch the rewind cleared.

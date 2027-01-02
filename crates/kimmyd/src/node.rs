@@ -3224,6 +3224,7 @@ async fn spawn_cluster(
 ) -> Result<Cluster> {
     if !config.cluster.enabled {
         engine.drop_spent_lives(true);
+        engine.name_expired_versions(true);
         return Ok(Cluster { tasks: Vec::new(), members: None, confirmer: None });
     }
 
@@ -3311,6 +3312,7 @@ async fn spawn_cluster(
     if !config.cluster.membership {
         // Without it no member says a word of its build, so none can know that all can.
         engine.drop_spent_lives(false);
+        engine.name_expired_versions(false);
     }
     if config.cluster.membership {
         let socket = tokio::net::UdpSocket::bind(config.cluster.bind)

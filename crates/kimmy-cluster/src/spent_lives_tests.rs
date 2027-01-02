@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use super::SpentLives::{Old, Open, Undecided};
+use super::Word::{Old, Open, Undecided};
 use super::*;
 use crate::discovery::SeedSource;
 use crate::facts::{Facts, next_decoded_seq};
@@ -14,10 +14,10 @@ use kimmy_core::{Epoch, Hlc, Origin};
 // ---------------------------------------------------------------------------------------------------------------------
 
 const N: usize = 3;
-type Rule = fn(&[Peer], bool, bool) -> SpentLives;
+type Rule = fn(&[Peer], bool, bool) -> Word;
 
 /// What a member knows of the one at an address: nothing, that it is there, or its last block.
-type Known = Option<Option<Option<SpentLives>>>;
+type Known = Option<Option<Option<Word>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Member {
@@ -97,7 +97,7 @@ struct Found {
 }
 
 impl Setup {
-    fn word(&self, state: &State, i: usize) -> SpentLives {
+    fn word(&self, state: &State, i: usize) -> Word {
         let me = &state[i];
         let others = || (0..N).filter(|j| *j != i);
         let mut peers = [Peer { up: false, said: None }; N];
@@ -551,7 +551,7 @@ impl Lab {
         let seeds = self.seeds[i].iter().map(|j| addr(*j)).collect();
         members.seed_static_peers(&[SeedSource::Static(seeds)], addr(i));
         begin(&engine, &members, None);
-        members.agreement().others.lock().read(&self.vectors[i]);
+        members.agreement(About::SpentLives).others.lock().read(&self.vectors[i]);
         self.running[i] = Some(Running { engine, members });
     }
 
@@ -618,7 +618,7 @@ impl Lab {
             member.engine.set_default_join_retention(Duration::from_millis(1));
         }
         std::thread::sleep(Duration::from_millis(20));
-        self.running.iter().flatten().for_each(|member| member.members.weigh_spent_lives(None));
+        self.running.iter().flatten().for_each(|member| member.members.weigh_words());
     }
 
     fn all_meet(&mut self) {
@@ -878,7 +878,7 @@ fn a_node_that_knows_no_other_member_is_undecided_unless_it_is_said_to_be_the_on
             members.record_discovered_peers([addr(0)], &Default::default());
             let store = engine(&format!("{name} {expected:?}"));
             begin(&store, &members, expected);
-            members.weigh_spent_lives(None);
+            members.weigh_words();
             assert_eq!(store.drops_spent_lives(), expected == Some(1), "{name}, {expected:?}");
         }
     }
@@ -897,10 +897,10 @@ fn a_member_waits_until_its_seeds_are_known() {
     members.hear_spent_lives(node, Some(Undecided), Some(&VersionVector::new()), 1);
     assert!(!store.drops_spent_lives(), "the name has not been resolved");
     members.record_discovered_peers([addr(0), addr(1), addr(2)], &Default::default());
-    members.weigh_spent_lives(None);
+    members.weigh_words();
     assert!(!store.drops_spent_lives(), "it stands for one more");
     members.record_discovered_peers([addr(0), addr(1)], &Default::default());
-    members.weigh_spent_lives(None);
+    members.weigh_words();
     assert!(store.drops_spent_lives());
 }
 
@@ -1006,4 +1006,47 @@ fn a_member_says_for_whom_it_waits() {
     members.hear_spent_lives(node(3), Some(Undecided), Some(&VersionVector::new()), 5);
     assert!(store.drops_spent_lives());
     assert_eq!(waits(), SpentLivesWait { dropped: true, ..SpentLivesWait::default() });
+}
+
+/// The version that an expiry ended has a word of its own (ADR-335). A member of 0.76.0 can drop spent lives and has no word on
+/// the versions: the first is agreed on beside it, the second waits for it, and stops when such a member comes back.
+#[test]
+fn a_member_that_cannot_read_which_version_an_expiry_ended_holds_up_that_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
+    let members = Members::default();
+    members.set_facts_source(Arc::new(|| Facts {
+        spent_lives: Some(Undecided),
+        expired_versions: Some(Undecided),
+        ..Facts::default()
+    }));
+    members.seed_static_peers(&[SeedSource::Static(vec![addr(1)])], addr(0));
+    begin(&store, &members, None);
+    let node = NodeId::from_bytes([1; 16]);
+    members.insert_for_test(addr(1), node);
+    let does = || (store.drops_spent_lives(), store.names_expired_versions());
+    let says = || {
+        let block = members.local_facts().unwrap().0;
+        (block.spent_lives, block.expired_versions)
+    };
+    let hears = |spent_lives, expired_versions, seq| {
+        let block = Facts { spent_lives, expired_versions, ..Facts::default() };
+        members.hear_words(node, &block, Some(&VersionVector::new()), seq);
+    };
+    assert_eq!((does(), says()), ((false, false), (Some(Undecided), Some(Undecided))));
+    hears(Some(Undecided), None, 1);
+    assert_eq!((does(), says()), ((true, false), (Some(Open), Some(Old))));
+    hears(Some(Open), Some(Undecided), 2);
+    assert_eq!((does(), says()), ((true, true), (Some(Open), Some(Open))));
+    hears(Some(Open), None, 3);
+    assert_eq!((does(), says()), ((true, false), (Some(Open), Some(Old))));
+
+    // on the wire
+    let block = Facts { expired_versions: Some(Open), ..Facts::default() };
+    let block = bson::serialize_to_document(&block).unwrap();
+    assert_eq!(block.get_str("expired_versions").unwrap(), "open");
+    assert!(!block.contains_key("spent_lives"));
+    assert!(
+        !bson::serialize_to_document(&Facts::default()).unwrap().contains_key("expired_versions")
+    );
 }
