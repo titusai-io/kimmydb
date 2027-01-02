@@ -149,7 +149,10 @@ an operator sets it — a per-principal request budget
 (`server.rate_limit.per_principal`; over it `429` with `Retry-After`, on any
 route that takes a token). The bodies of all requests together also have a limit, in the memory they take and not
 in their bytes ([ADR-319](decisions.md#adr-319--the-bodies-of-requests-do-not-end-a-member)): a large one waits for
-its turn, and is answered `503 timeout` with `retry: wait` where it does not get one in time. A client should treat a `429` as possible on every
+its turn, and is answered `503 timeout` with `retry: wait` where it does not get one in time. The head of a request has
+limits of the HTTP layer: over HTTP/2 all headers together may have about 16 KiB, so a longer token needs HTTP/1.1,
+which takes some 400 KiB. A client that is still sending when its head is refused may see a broken connection and not
+the answer. A client should treat a `429` as possible on every
 authenticated call, not only on login. See
 [Security](security.md#limits-on-authenticated-requests).
 

@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum_server::tls_rustls::RustlsConfig;
-use kimmy_api::request_memory::HTTP2_REQUESTS;
+use kimmy_api::request_memory::{HTTP2_BODY_WINDOW, WAIT_ON_ONE_CONNECTION};
 use kimmy_auth::{JwkSet, OidcVerifier, TokenIssuer, UserStore};
 use kimmy_storage::{Engine, RetentionPolicy};
 use tracing::{debug, error, info, warn};
 
 use crate::config::{AuthConfig, Config, OidcConfig};
-use crate::connection_memory::{Connection, ConnectionMemory};
+use crate::connection::Connection;
 use crate::lifecycle;
 
 /// Filename of the redb database inside the data directory.
@@ -784,11 +784,8 @@ async fn start_and_serve(
     // and the accept-error counter.
     let engine_slot: Arc<std::sync::OnceLock<Arc<Engine>>> = Arc::default();
     let accept_slot: AcceptErrorSlot = Arc::default();
-    // The buffers of the connections have a part of what the bodies of requests may take.
-    let memory = crate::aggmem::detect_system();
-    let share = crate::aggmem::merge_state_share(&memory, config.caches(&memory).pages.bytes);
     let serving = ServerTask::start(serve(
-        (listener, ConnectionMemory::of(share)),
+        listener,
         front.clone(),
         tls.clone(),
         early.wait(),
@@ -2779,6 +2776,11 @@ pub async fn probe_oidc(oidc: &OidcConfig) -> Result<usize> {
     Ok(keys.keys.len())
 }
 
+/// The requests that one HTTP/2 connection may have at one time. More than can wait for the memory
+/// of their bodies (ADR-319), so that a small request gets through beside those.
+const HTTP2_REQUESTS: u32 = 512;
+const _: () = assert!(HTTP2_REQUESTS as usize > WAIT_ON_ONE_CONNECTION);
+
 /// Serve the router, with or without TLS.
 ///
 /// Both paths use `into_make_service_with_connect_info`, which is not optional:
@@ -2788,7 +2790,7 @@ pub async fn probe_oidc(oidc: &OidcConfig) -> Result<usize> {
 /// in-flight requests on SIGTERM makes every rolling restart a source of
 /// client-visible errors.
 async fn serve(
-    (listener, memory): (tokio::net::TcpListener, ConnectionMemory),
+    listener: tokio::net::TcpListener,
     front: crate::front::Front,
     tls: Option<RustlsConfig>,
     signal: impl std::future::Future<Output = ()> + Send + 'static,
@@ -2859,9 +2861,8 @@ async fn serve(
         }
     });
 
-    let window = memory.http2_body_window();
-    let listener = Accepting::from_std(std_listener, memory, on_accept_error)
-        .context("preparing the listener")?;
+    let listener =
+        Accepting::from_std(std_listener, on_accept_error).context("preparing the listener")?;
     let mut server = axum_server::Server::<Peer>::from_listener(listener).handle(handle.clone());
     // The window of a connection is that of one body for each of its requests: were it less, the
     // bodies that wait for their turn would fill it, and those that have their turn could not come.
@@ -2869,8 +2870,8 @@ async fn serve(
         .http_builder()
         .http2()
         .max_concurrent_streams(HTTP2_REQUESTS)
-        .initial_stream_window_size(window)
-        .initial_connection_window_size(HTTP2_REQUESTS * window);
+        .initial_stream_window_size(HTTP2_BODY_WINDOW)
+        .initial_connection_window_size(HTTP2_REQUESTS * HTTP2_BODY_WINDOW);
     match tls {
         Some(tls) => {
             server
@@ -2912,8 +2913,6 @@ impl axum::extract::connect_info::Connected<Peer> for std::net::SocketAddr {
 /// paths, at most once a second.
 struct Accepting {
     listener: tokio::net::TcpListener,
-    /// What its connections share for their buffers.
-    memory: ConnectionMemory,
     /// Told of each error that is the listener's own, for the counter. Filled
     /// once the node's metrics exist, which is after the listener is serving
     /// (ADR-198): an error before then is logged and not counted.
@@ -2924,11 +2923,10 @@ struct Accepting {
 impl Accepting {
     fn from_std(
         listener: std::net::TcpListener,
-        memory: ConnectionMemory,
         on_error: AcceptErrorSlot,
     ) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        Ok(Self { listener, memory, on_error, logged: std::sync::Mutex::new(None) })
+        Ok(Self { listener, on_error, logged: std::sync::Mutex::new(None) })
     }
 
     /// Say what an accept error was: a client's own (debug, not counted) or
@@ -2963,7 +2961,6 @@ impl axum_server::AddrListener<Connection, Peer> for Accepting {
         let listener = tokio::net::TcpListener::bind(addr.0).await?;
         Ok(Self {
             listener,
-            memory: ConnectionMemory::of(usize::MAX),
             on_error: AcceptErrorSlot::default(),
             logged: std::sync::Mutex::new(None),
         })
@@ -2971,7 +2968,7 @@ impl axum_server::AddrListener<Connection, Peer> for Accepting {
 
     async fn accept_stream(&self) -> std::io::Result<(Connection, Peer)> {
         match self.listener.accept().await {
-            Ok((stream, addr)) => Ok((self.memory.connection(stream), Peer(addr))),
+            Ok((stream, addr)) => Ok((Connection(stream), Peer(addr))),
             Err(error) => {
                 self.note(&error);
                 Err(error)
@@ -5658,8 +5655,7 @@ mod tests {
         std_listener.set_nonblocking(true).unwrap();
         let slot = AcceptErrorSlot::default();
         assert!(slot.set(hook).is_ok());
-        let accepting =
-            Accepting::from_std(std_listener, ConnectionMemory::of(usize::MAX), slot).unwrap();
+        let accepting = Accepting::from_std(std_listener, slot).unwrap();
         accepting.note(&std::io::Error::from(std::io::ErrorKind::ConnectionAborted));
         accepting.note(&std::io::Error::from(std::io::ErrorKind::ConnectionReset));
         assert_eq!(counted.load(std::sync::atomic::Ordering::Relaxed), 0);
@@ -5695,7 +5691,7 @@ mod tests {
         let (stopped, mut stop_at) = tokio::sync::oneshot::channel::<tokio::time::Instant>();
         let drain = Duration::from_millis(400);
         let served = tokio::spawn(serve(
-            (listener, ConnectionMemory::of(usize::MAX)),
+            listener,
             crate::front::Front::ready(app),
             None,
             async move {
@@ -5748,7 +5744,7 @@ mod tests {
         let (signal, signalled) = tokio::sync::oneshot::channel::<()>();
         let drain = Duration::from_millis(400);
         let served = tokio::spawn(serve(
-            (listener, ConnectionMemory::of(usize::MAX)),
+            listener,
             crate::front::Front::ready(app),
             None,
             async move {
@@ -5778,25 +5774,18 @@ mod tests {
             addr.to_string()
         }
 
-        /// How long the body was, and the longest header.
-        async fn length(request: axum::extract::Request) -> String {
-            let header = request.headers().values().map(|value| value.len()).max();
-            let body = axum::body::to_bytes(request.into_body(), usize::MAX).await.unwrap();
-            assert!(body.iter().enumerate().all(|(n, byte)| *byte == (n % 251) as u8));
-            format!("{} {}", body.len(), header.unwrap_or(0))
-        }
+        serve_app(axum::Router::new().route("/peer", axum::routing::get(peer)), tls).await
+    }
 
-        let app = axum::Router::new()
-            .route("/peer", axum::routing::get(peer))
-            .route("/length", axum::routing::post(length));
+    /// Serve `app` as a node does, and return where it is.
+    async fn serve_app(app: axum::Router, tls: Option<RustlsConfig>) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             // Nothing shuts this down: the test drops it when it is finished.
             let signal = std::future::pending::<()>();
             let _ = serve(
-                // As little for each connection as there is with very many of them.
-                (listener, ConnectionMemory::of(0)),
+                listener,
                 crate::front::Front::ready(app),
                 tls,
                 signal,
@@ -5859,39 +5848,6 @@ mod tests {
             "the peer address must survive the TLS serving stack, or every caller shares one \
              rate-limit bucket; handler saw {body:?}"
         );
-    }
-
-    /// With so many connections that one gets the least there is for its buffers, a request is as
-    /// long as it may be otherwise: its header, and its body.
-    #[tokio::test]
-    async fn small_buffers_shorten_no_request() {
-        async fn ask(mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
-            let (header, body) = ("h".repeat(200 * 1024), 3 * 1024 * 1024);
-            let head = format!(
-                "POST /length HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Long: {header}\r\n\
-                 Content-Length: {body}\r\n\r\n"
-            );
-            stream.write_all(head.as_bytes()).await.unwrap();
-            let sent: Vec<u8> = (0..body).map(|n| (n % 251) as u8).collect();
-            stream.write_all(&sent).await.unwrap();
-            stream.flush().await.unwrap();
-            let mut raw = Vec::new();
-            stream.read_to_end(&mut raw).await.unwrap();
-            let response = String::from_utf8_lossy(&raw);
-            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-            assert!(response.ends_with(&format!("{body} {}", header.len())), "{response}");
-        }
-
-        kimmy_cluster::tls::install_provider();
-        let (_dir, cert, key, der) = self_signed();
-        let tls = RustlsConfig::from_pem_file(&cert, &key).await.unwrap();
-        let addr = serve_echoing_peer(Some(tls)).await;
-        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        ask(client_config(der).connect(name, stream).await.unwrap()).await;
-
-        let addr = serve_echoing_peer(None).await;
-        ask(tokio::net::TcpStream::connect(addr).await.unwrap()).await;
     }
 
     #[tokio::test]

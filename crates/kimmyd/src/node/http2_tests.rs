@@ -1,11 +1,12 @@
 //! Many requests at one time on one HTTP/2 connection, whose bodies wait for memory (ADR-319), the
 //! answer of one whose client does not read it (ADR-322), many of those (ADR-326), and small
-//! answers beside large ones (ADR-329).
+//! answers beside large ones (ADR-329). And over HTTP/1.1, what a client is answered whose body is
+//! refused, and how much one read of a connection brings (ADR-332).
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use kimmy_api::request_memory::{Door, WAIT_ON_ONE_CONNECTION};
+use kimmy_api::request_memory::Door;
 use kimmy_auth::{Grant, Principal};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -30,15 +31,7 @@ async fn node() -> (kimmy_api::SharedState, SocketAddr, String, tempfile::TempDi
     let addr = listener.local_addr().unwrap();
     let front = crate::front::Front::ready(app);
     let never = std::future::pending::<()>();
-    tokio::spawn(serve(
-        (listener, ConnectionMemory::of(ACCOUNT)),
-        front,
-        None,
-        never,
-        DRAIN_TIMEOUT,
-        || {},
-        Default::default(),
-    ));
+    tokio::spawn(serve(listener, front, None, never, DRAIN_TIMEOUT, || {}, Default::default()));
     (state, addr, token, dir)
 }
 
@@ -400,4 +393,122 @@ async fn a_large_answer_has_no_more_of_a_turn_than_a_piece_of_it() {
         let whole = String::from_utf8_lossy(&of.answer).contains(&text);
         assert_eq!((whole, of.longest), (true, PIECE), "{method} {path} {body}");
     }
+}
+
+/// Read one answer: its head and as much of a body as the head says.
+async fn answer(stream: &mut TcpStream) -> (String, String) {
+    let mut got = Vec::new();
+    loop {
+        let at = got.windows(4).position(|four| four == b"\r\n\r\n");
+        if let Some(at) = at {
+            let head = String::from_utf8(got[..at + 4].to_vec()).unwrap().to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .map_or(0, |length| length.parse().unwrap());
+            if got.len() >= at + 4 + length {
+                return (head, String::from_utf8(got[at + 4..].to_vec()).unwrap());
+            }
+        }
+        let read = tokio::time::timeout(Duration::from_secs(20), stream.read_buf(&mut got));
+        assert_ne!(read.await.unwrap().unwrap(), 0, "the connection has ended");
+    }
+}
+
+/// A body that gets no room is read to its end all the same, and its client gets the `503` with all
+/// of it, on a connection that goes on.
+#[tokio::test]
+async fn a_refused_body_is_read_whole_and_its_client_gets_the_503() {
+    use axum::response::IntoResponse;
+    use kimmy_api::request_memory::{Connection, RequestMemory, weigh};
+
+    const LONG: usize = 1_900_000;
+    let memory = Arc::new(RequestMemory::new(1 << 20));
+    let read = move |request: axum::extract::Request| {
+        let memory = Arc::clone(&memory);
+        async move {
+            let from = Connection::of(request.version(), request.extensions());
+            let until = Some(Instant::now() + Duration::from_secs(2));
+            let body = request.into_body();
+            let (body, share) = weigh(&memory, Door::Insert, from, body, until, 2 * LONG);
+            match axum::body::to_bytes(body, 2 * LONG).await {
+                Ok(_) => "read".into_response(),
+                Err(_) => share.refusal().unwrap().into_response(),
+            }
+        }
+    };
+    let app = axum::Router::new().route("/read", axum::routing::post(read));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let front = crate::front::Front::ready(app);
+    let never = std::future::pending::<()>();
+    tokio::spawn(serve(listener, front, None, never, DRAIN_TIMEOUT, || {}, Default::default()));
+
+    let head = |length: usize| {
+        format!("POST /read HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n\r\n")
+    };
+    // This one sends nothing and so keeps all the room for as long as it is open.
+    let mut first = TcpStream::connect(addr).await.unwrap();
+    first.write_all(head(LONG).as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut refused = TcpStream::connect(addr).await.unwrap();
+    refused.write_all(head(LONG).as_bytes()).await.unwrap();
+    refused.write_all(&vec![b'1'; LONG]).await.unwrap();
+    let (status, body) = answer(&mut refused).await;
+    assert!(status.starts_with("http/1.1 503"), "{status}");
+    assert!(body.contains("nothing was read or written") && body.ends_with('}'), "{body}");
+    // All of the body was read, or what is left of it would be taken for this request.
+    refused.write_all(head(2).as_bytes()).await.unwrap();
+    refused.write_all(b"[]").await.unwrap();
+    assert_eq!(answer(&mut refused).await.1, "read");
+
+    // Over HTTP/2 it is read whole as well: with the answer nothing is left to send.
+    let mut over_http2 = Client::connect(addr, String::new()).await;
+    over_http2.post("/read", "1".repeat(LONG)).await;
+    assert_eq!(over_http2.answers(0..1).await, [false]);
+    let refused = &over_http2.requests[0];
+    assert!(refused.left.is_empty(), "{} bytes were not asked for", refused.left.len());
+    let body = String::from_utf8_lossy(&refused.answer);
+    assert!(body.contains("nothing was read or written") && body.ends_with('}'), "{body}");
+    drop(first);
+}
+
+/// One read of a connection brings 64 KiB at most, so the server's buffer for it stops at 128 KiB
+/// (ADR-332). A piece of a body is what one read brought, so no piece is longer than that, and what
+/// comes is what was sent.
+#[tokio::test]
+async fn one_read_of_a_connection_brings_at_most_64_kib() {
+    use futures::StreamExt;
+
+    const LONG: usize = 8 * 1024 * 1024;
+    let read = async |request: axum::extract::Request| {
+        let mut pieces = request.into_body().into_data_stream();
+        let (mut came, mut longest, mut as_sent) = (0, 0, true);
+        while let Some(piece) = pieces.next().await {
+            let piece = piece.unwrap();
+            longest = longest.max(piece.len());
+            as_sent &= piece.iter().enumerate().all(|(n, byte)| *byte == ((came + n) % 251) as u8);
+            came += piece.len();
+        }
+        format!("{came} {as_sent} {longest}")
+    };
+    let app = axum::Router::new()
+        .route("/read", axum::routing::post(read))
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let front = crate::front::Front::ready(app);
+    let never = std::future::pending::<()>();
+    tokio::spawn(serve(listener, front, None, never, DRAIN_TIMEOUT, || {}, Default::default()));
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!("POST /read HTTP/1.1\r\nHost: x\r\nContent-Length: {LONG}\r\n\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let body: Vec<u8> = (0..LONG).map(|n| (n % 251) as u8).collect();
+    stream.write_all(&body).await.unwrap();
+    let (status, said) = answer(&mut stream).await;
+    assert!(status.starts_with("http/1.1 200"), "{status}");
+    let longest = said.strip_prefix(&format!("{LONG} true ")).unwrap_or_else(|| panic!("{said}"));
+    assert!(longest.parse::<usize>().unwrap() <= crate::connection::MOST_AT_ONCE, "{said}");
 }

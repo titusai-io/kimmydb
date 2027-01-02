@@ -39,25 +39,14 @@ pub const DEFAULT_REQUEST_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
 pub const LIGHT_BYTES: usize = 256 * 1024;
 
 /// The most bodies that wait on one connection, for room or for their share. Over HTTP/2 a
-/// connection has many requests at one time, and `kimmyd` takes 64 more than this many
-/// ([`HTTP2_REQUESTS`]), so there is
+/// connection has many requests at one time, and `kimmyd` takes 64 more than this many, so there is
 /// always a place for those that need not wait. One connection had 200 of all kinds before bodies
 /// could wait, so none that a client had at work then is refused here.
 pub const WAIT_ON_ONE_CONNECTION: usize = 448;
 
-/// The requests that `kimmyd` lets one HTTP/2 connection have at one time.
-pub const HTTP2_REQUESTS: u32 = 512;
-const _: () = assert!(HTTP2_REQUESTS as usize > WAIT_ON_ONE_CONNECTION);
-
-/// What a client may send of the body of one HTTP/2 request before the node reads it, where all
-/// bodies may take `bytes`: the window that `kimmyd` gives each request. All those of a connection
-/// may have a quarter of the account there, as the buffers of all connections may, but one has 256
-/// KiB at most, which is what one round trip can bring, and never less than the 64 KiB that a client
-/// expects that was told nothing.
-pub fn http2_body_window(bytes: usize) -> u32 {
-    let each = bytes / 4 / HTTP2_REQUESTS as usize;
-    u32::try_from(each).unwrap_or(u32::MAX).clamp(64 * 1024, 256 * 1024)
-}
+/// What a client may send of the body of one HTTP/2 request before the node reads it, which is the
+/// window that `kimmyd` gives each of them.
+pub const HTTP2_BODY_WINDOW: u32 = 256 * 1024;
 
 /// How long a body waits for its share where the request has no deadline: the time a request has
 /// where nobody set another (`server.request_timeout_secs`).
@@ -558,10 +547,9 @@ impl Connection {
         self.client
     }
 
-    /// What there can be in memory of a body of `bytes` before any of it has been read, where all
-    /// bodies may take `account`.
-    fn unread(self, bytes: usize, account: usize) -> usize {
-        if self.http2 { bytes.min(http2_body_window(account) as usize) } else { bytes }
+    /// What there can be in memory of a body of `bytes` before any of it has been read.
+    fn unread(self, bytes: usize) -> usize {
+        if self.http2 { bytes.min(HTTP2_BODY_WINDOW as usize) } else { bytes }
     }
 }
 
@@ -663,7 +651,7 @@ impl RequestMemory {
 
     /// A place in the line for a body of `bytes`. Where there is none the body is refused at once.
     fn line_up(&self, door: Door, bytes: usize, from: Connection) -> Result<Held, ApiError> {
-        let unread = from.unread(bytes, self.bytes()).min(self.bytes());
+        let unread = from.unread(bytes).min(self.bytes());
         self.line.take_now(Account::ask(door, unread)).ok_or_else(|| {
             self.refuse(
                 "the bodies of other requests that wait for their turn have all the memory there \
@@ -1208,13 +1196,6 @@ mod tests {
     }
 
     #[test]
-    fn the_window_of_a_request_over_http2_follows_the_memory() {
-        // The accounts of members of 1, 2, 4 and 64 GiB.
-        let windows = [112, 368, 800, 15 * 1024].map(|mib| http2_body_window(mib << 20) / 1024);
-        assert_eq!(windows, [64, 184, 256, 256]);
-    }
-
-    #[test]
     fn the_names_of_a_path_are_counted_and_the_point_of_a_number_is_not() {
         let names = |text: &str| (tally(text).all.dots, tally(text).all.levels);
         assert_eq!(names(r#"{"a.b.c":1.5,"d":["$e.f",0.25],"e.f" :"g.h.i"}"#), (6, 3));
@@ -1702,6 +1683,34 @@ mod tests {
         assert_eq!(memory.room.held(), 190 * KIB);
         drop((waits, line, insert));
         assert_eq!((memory.room.held(), memory.line.held()), (0, 0), "the clients have left");
+    }
+
+    /// What still comes of a refused body is read and dropped at once, however many are refused, so
+    /// that each client has sent all of it and reads its answer (ADR-332). None waits for another.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_body_is_read_whole_whatever_the_number() {
+        const MANY: u64 = 1_000;
+        let memory = account(400);
+        let all = Account::ask(Door::Insert, memory.line.bytes());
+        let _line = memory.line.take_now(all).unwrap();
+        let read = Arc::new(AtomicU64::new(0));
+        let refused: Vec<_> = (0..MANY)
+            .map(|_| {
+                let counts = Arc::clone(&read);
+                let pieces = futures::stream::iter((0..10).map(move |_| {
+                    counts.fetch_add(1, Ordering::Relaxed);
+                    Ok::<_, axum::Error>(Bytes::from_static(&[b'1'; 40 * KIB]))
+                }));
+                let body = http_body_util::Limited::new(Body::from_stream(pieces), 400 * KIB);
+                let (body, share) = weigh(&memory, Door::Insert, HERE, Body::new(body), None, MOST);
+                (Box::pin(axum::body::to_bytes(body, usize::MAX)), share)
+            })
+            .collect();
+        for (mut body, share) in refused {
+            assert!(soon(&mut body).await.expect("it does not wait").is_err());
+            assert!(share.refusal().is_some());
+        }
+        assert_eq!(read.load(Ordering::Relaxed), 10 * MANY);
     }
 
     /// A connection has room for more requests than may wait on it, so that those which need not

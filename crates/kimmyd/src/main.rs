@@ -6,7 +6,7 @@ mod backlog;
 mod cachemem;
 mod cli;
 mod config;
-mod connection_memory;
+mod connection;
 mod facts;
 mod front;
 mod lifecycle;

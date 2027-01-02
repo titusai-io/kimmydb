@@ -537,11 +537,15 @@ as that of [the merge state of one write](#memory-of-the-merge-state-of-a-wide-d
 - **What clients send is not read before there is room for it.** The bytes of the bodies that arrive or wait have half as much memory as
   the account, beside it. All that wait may have twice the account, which grows with the memory: 112 bodies of 2 MiB with 1 GiB, 368 with
   2 GiB, 800 with 4 GiB. New documents have a third of that beside it. The next one is answered `503` at once. Over HTTP/2 a body counts
-  there for 256 KiB at most, and for 64 KiB with 1 GiB, because no more of it is sent before the member reads it.
-- **What has come and was not read yet is bounded as well.** The connections share a quarter of the account for the buffers that the kernel
-  has for them, and as much for those of the server ([ADR-332](decisions.md#adr-332--the-buffers-of-the-connections-share-an-amount-of-memory)).
-  Up to 64 connections with 1 GiB, 184 with 2 GiB and 400 with 4 GiB nothing changes for them. Beyond that each has less, down to 64 KiB in
-  the kernel, so a client that is far away sends a large body more slowly. No connection is refused for it.
+  there for 256 KiB at most, because no more of it is sent before the member reads it.
+- **What a client has sent and nobody has read counts to the memory of the member as well**, up to all of a large body for each connection, and
+  over HTTP/2 up to 256 KB for each request. No account of the member holds it. One read of a connection brings at most 64 KiB, so the member's own
+  buffer for one over HTTP/1.1 stays at 128 KiB. What still comes of a refused body is read and dropped at once. A member of 1 GiB with
+  200,000 documents stood, in three runs of three, a thousand connections that had each sent a large body before and then all sent the next in
+  the same second, a thousand clients that send bulk inserts of 1.9 MB, and 200 HTTP/2 connections of five such inserts each. It does not stand
+  every such moment: one of three runs with a thousand clients that send filters of 1.9 MB ended it
+  ([ADR-332](decisions.md#adr-332--one-read-of-a-connection-brings-at-most-64-kib)).
+  For that many large bodies at one time give a member more memory, or put a proxy in front of it that limits the connections.
 - **An HTTP/2 connection takes 512 requests at one time, and 448 bodies may wait on it.** The next body that would have to wait is answered `503`
   at once, so small requests get through beside those that wait. A client that has more large bodies under way takes a second connection.
 - **Give small requests a connection of their own beside a hundred or more large bodies on a slow link.** Some HTTP/2 clients send the heads of
