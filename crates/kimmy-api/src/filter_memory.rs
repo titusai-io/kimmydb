@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::StatusCode;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{ApiError, ErrorCode};
 use crate::event_filter::EventFilter;
@@ -19,6 +20,14 @@ use crate::event_filter::EventFilter;
 /// A filter that takes less is neither counted nor refused, so an ordinary change stream opens
 /// whatever others hold. Its connection takes more than that.
 pub(crate) const LIGHT_BYTES: usize = 16 * 1024;
+
+/// A stored registration that is no longer than this is read without asking: decoded it takes a few
+/// MiB, and all that a member can read at one time are no burden to it.
+const SHORT_RECORD: usize = 256 * 1024;
+
+/// What a decoded record takes for each byte of it stored, at the most: a list of short lists is
+/// some twelve times, one of empty lists less than this.
+const DECODED_PER_STORED: usize = 16;
 
 /// What a filter that takes `bytes` is counted for.
 pub(crate) fn counted(bytes: usize) -> usize {
@@ -32,6 +41,9 @@ pub struct FilterMemory {
     streams: usize,
     webhooks: usize,
     held: AtomicUsize,
+    /// A permit for each MiB of the share of the bodies, for the changes that read long records.
+    reading: Arc<Semaphore>,
+    mebibytes: u32,
 }
 
 impl Default for FilterMemory {
@@ -43,7 +55,29 @@ impl Default for FilterMemory {
 impl FilterMemory {
     /// Of a share of `bytes` the streams have half and the webhooks a quarter.
     pub fn new(bytes: usize) -> Self {
-        Self { streams: bytes / 2, webhooks: bytes / 4, held: AtomicUsize::new(0) }
+        let mebibytes = u32::try_from(bytes >> 20).unwrap_or(u32::MAX).max(1);
+        let reading = Arc::new(Semaphore::new(mebibytes as usize));
+        Self {
+            streams: bytes / 2,
+            webhooks: bytes / 4,
+            held: AtomicUsize::new(0),
+            reading,
+            mebibytes,
+        }
+    }
+
+    /// Wait for the room to read a registration of `stored` bytes and to hold it: none is asked for a
+    /// short one. A webhook of an earlier release can take a tenth of a small member, and every change
+    /// reads it, so as many changes at one time ended the member. What has the room must not wait for
+    /// anything but the store.
+    pub(crate) async fn room_to_read(&self, stored: usize) -> Option<OwnedSemaphorePermit> {
+        if stored <= SHORT_RECORD {
+            return None;
+        }
+        let needs = stored.saturating_mul(DECODED_PER_STORED).div_ceil(1 << 20);
+        let needs = u32::try_from(needs).unwrap_or(u32::MAX).min(self.mebibytes);
+        // Never closed.
+        Arc::clone(&self.reading).acquire_many_owned(needs).await.ok()
     }
 
     /// What the filters of all open streams may take together.

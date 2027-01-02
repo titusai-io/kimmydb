@@ -693,6 +693,16 @@ fn room_for_filter<'a>(
     Ok(Some(guard))
 }
 
+/// [`crate::filter_memory::FilterMemory::room_to_read`] for the registration `key`.
+async fn room_to_read(
+    state: &SharedState,
+    meta: &kimmy_storage::CollectionMeta,
+    key: &kimmy_core::DocId,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ApiError> {
+    let stored = state.engine.stored_len(meta, key)?.unwrap_or(0);
+    Ok(state.filter_memory().room_to_read(stored).await)
+}
+
 /// Update an existing subscription's URL, operations, filter, or dead-letter policy.
 ///
 /// Preserves the subscription id, signing secret, `receiverToken`, audit fields, and
@@ -776,12 +786,20 @@ pub async fn update(
     };
 
     // Fast pre-check so unknown or cross-collection ids fail 404 before doing DNS/embed work.
-    let Some(mut existing) = state.engine.get(&meta, &key)?.filter(belongs) else {
+    // Nothing below reads the filter that the webhook has now, and one of an earlier release can
+    // take a tenth of a small member. It goes before this request waits for anything, and before
+    // another such record is read.
+    let existing = {
+        let _room = room_to_read(state, &meta, &key).await?;
+        let mut existing = state.engine.get(&meta, &key)?.filter(belongs);
+        if let Some(existing) = &mut existing {
+            existing.remove("filter");
+        }
+        existing
+    };
+    let Some(existing) = existing else {
         return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
     };
-    // Nothing below reads the filter that the webhook has now, and one of an earlier release can
-    // take a tenth of a small member. It goes before this request waits for anything.
-    existing.remove("filter");
     let was_semantic = existing.get_document("semantic").is_ok();
     // A caller lacking `Action::Search` must not redirect `url` or alter `filter` on an existing
     // semantic subscription (only clearing `semantic` removes semantic access). Re-checked inside
@@ -829,6 +847,11 @@ pub async fn update(
     if let Some(url) = &request.url {
         policy.check_for_request(url).await.map_err(ApiError::egress)?;
     }
+
+    // From here to the commit the record is read again, under locks that a thread waits for. Who
+    // changes a long one waits for the room here, and no thread with it. Nothing below waits for
+    // anything but the store.
+    let _room = room_to_read(state, &meta, &key).await?;
 
     if let PatchField::Set(dlq) = &request.dead_letter_collection {
         // Re-check existence and effective `(maxAttempts, deadLetterCollection)` validity after
@@ -1039,6 +1062,82 @@ pub fn remove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change reads the record it changes, and that of a webhook of an earlier release can take a
+    /// tenth of a small member: as many changes at one time ended it. Those to a long record wait
+    /// for room, before the first read and again before the reads under the locks, and hold no
+    /// thread with them: the runtime here has one. A short one waits for nothing.
+    #[tokio::test]
+    async fn changes_to_long_records_wait_for_room_and_short_ones_do_not() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        let auth = Auth(kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]));
+        let fast = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let request = RegisterRequest {
+            url: "http://127.0.0.1:9/hook".into(),
+            operations: None,
+            receiver_token: false,
+            filter: None,
+            max_attempts: None,
+            dead_letter_collection: None,
+            semantic: None,
+        };
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let created = register(&state, &auth, "shop", "orders", &request, &fast).await.unwrap();
+            ids.push(created["id"].as_str().unwrap().to_string());
+        }
+        // The first as a release without the bound left it.
+        let meta = registry(&state).unwrap();
+        let key = kimmy_core::DocId::String(ids[0].clone());
+        let mut record = state.engine.get(&meta, &key).unwrap().unwrap();
+        let list: Vec<i64> = (0..40_000).collect();
+        record.insert("filter", bson::doc! { "n": { "$in": list } });
+        state.engine.replace(&meta, &key, record, false).unwrap();
+
+        let change = UpdateRequest {
+            url: Some("http://slow.example/new".into()),
+            operations: None,
+            filter: PatchField::Absent,
+            max_attempts: PatchField::Absent,
+            dead_letter_collection: PatchField::Absent,
+            semantic: PatchField::Absent,
+        };
+        let gated = GatedLookup::new();
+        let slow =
+            EgressPolicy::new(crate::egress::WEBHOOKS, Vec::new()).with_lookup(gated.lookup());
+        let all = || state.filter_memory().room_to_read(usize::MAX);
+
+        let room = all().await;
+        let done = std::cell::Cell::new(false);
+        let mut long = std::pin::pin!(async {
+            let changed = update(&state, &auth, "shop", "orders", &ids[0], &change, &slow).await;
+            done.set(true);
+            changed
+        });
+        let waited = tokio::time::timeout(Duration::from_millis(200), &mut long).await;
+        assert!(waited.is_err(), "it did not wait at all");
+        // The name is looked up after the record has been read.
+        let looked_up = gated.entered.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(!looked_up, "it read the record without room");
+        let short =
+            UpdateRequest { url: Some("http://127.0.0.1:9/other".into()), ..Default::default() };
+        update(&state, &auth, "shop", "orders", &ids[1], &short, &fast).await.unwrap();
+        drop(room);
+
+        let (changed, ()) = tokio::join!(long, async {
+            gated.until_entered().await;
+            // Nothing is held while the name is looked up.
+            let room = tokio::time::timeout(Duration::from_secs(5), all()).await.unwrap();
+            gated.release();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!done.get(), "it read the record under the locks without room");
+            drop(room);
+        });
+        changed.unwrap();
+    }
 
     /// **Registration resolves the host off the worker.** It used to check
     /// the URL with a blocking lookup on the request's worker, which a

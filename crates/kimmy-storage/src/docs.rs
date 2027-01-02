@@ -530,6 +530,15 @@ impl Engine {
         Self::get_in(&self.db().begin_read()?, coll, id)
     }
 
+    /// The bytes of the record that [`Self::get`] would decode, without decoding it: what one who
+    /// must bound the memory of many such reads asks first. `None` where there is no record.
+    pub fn stored_len(&self, coll: &CollectionMeta, id: &DocId) -> Result<Option<usize>> {
+        let key = doc_key(id)?;
+        let txn = self.db().begin_read()?;
+        let docs = txn.open_table(tables::DOCS)?;
+        Ok(docs.get((coll.id.0, key.as_slice()))?.map(|raw| raw.value().len()))
+    }
+
     /// [`Self::get`] in a read transaction the caller holds.
     pub(crate) fn get_in(
         txn: &redb::ReadTransaction,
