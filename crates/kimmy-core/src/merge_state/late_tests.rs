@@ -45,6 +45,13 @@ fn the_late_cells_of_a_state_are_its_registers_slots_lives_deletes_and_recorded_
     let own = late_cells(&d, &neg(), Some(&del), 4096);
     assert_eq!(own.len(), 1, "{own:?}");
     assert_eq!((own[0].at.clone(), own[0].value.clone()), (LossAt::Document, None));
+    // so does an expiry, which keeps in the state what was written after the insert (ADR-335)
+    let mut w = Writer::from_state(m.w.id, c.clone(), o.clone());
+    let expiry = w.write_expiry(1).unwrap().stamp;
+    assert!(w.state.regs.values().any(|reg| reg.stamp == set), "premise");
+    let all = late_cells(&w.state, &ins, None, 4096);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!((all[0].at.clone(), all[0].stamp), (LossAt::Document, expiry));
     // a stored state: every cell after the event, whoever wrote it
     let all = late_cells(&c, &ins, None, 4096);
     assert!(all.iter().all(|cell| cell.stamp > ins) && all.len() == 2, "{all:?}");

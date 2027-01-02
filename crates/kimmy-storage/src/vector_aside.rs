@@ -335,7 +335,7 @@ impl crate::Engine {
         };
         let state = self.document_life_state_in(txn, &parent, &record.source)?;
         let aside = match &state {
-            Some(state) => state.unheard(&record.source_lives),
+            Some(state) => state.unheard(&record.source_lives, record.source_stamp()),
             // No stored state of the document: no life of it is heard of.
             None => true,
         };
@@ -497,7 +497,9 @@ impl crate::Engine {
         };
         let mut left = 0;
         for row in rows {
-            if row.entry.doc_id.is_none() || state.unheard(&row.record.source_lives) {
+            if row.entry.doc_id.is_none()
+                || state.unheard(&row.record.source_lives, row.record.source_stamp())
+            {
                 continue;
             }
             if self.door_keeps_aside_in(txn, shadow, &row.record, &state)? {
@@ -761,7 +763,7 @@ impl crate::Engine {
             }
             match &states[&doc] {
                 Some(state) => {
-                    if !state.unheard(&record.source_lives)
+                    if !state.unheard(&record.source_lives, record.source_stamp())
                         && !to_promote
                             .iter()
                             .any(|(s, source)| s.id == shadow.id && *source == record.source)
@@ -831,9 +833,10 @@ impl crate::Engine {
     }
 
     /// **AS-7**: a write of the state of the `field` document `source` of `parent` that ended a life with no delete
-    /// (an insert lost to a newer first insert) removes the held non-marker set of the document whose lives are all
-    /// ended, in `txn`, as the door removes one before it asks the order (LF-5), and writes no marker. A set that
-    /// names a life still alive stays.
+    /// (an insert lost to a newer first insert), or with one by age (ADR-335), removes the held non-marker set of the
+    /// document whose lives are all ended, in `txn`, as the door removes one before it asks the order (LF-5), and writes
+    /// no marker: a marker names lives, and what an expiry ended can come back. Every member takes the expiry and
+    /// removes its own. A set that names a life still alive stays, and so does one of a version the expiry had not seen.
     pub(crate) fn end_the_set_of_lives_ended_without_a_delete_in(
         &self,
         txn: &WriteTxn<'_>,

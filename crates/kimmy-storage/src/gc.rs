@@ -505,8 +505,10 @@ impl Engine {
                     // An entry of a `field` document that carries its state: what it recorded of its writer is no
                     // longer an entry here, which the rewind of the document must know (`missing.rs`), in the
                     // transaction that removes it.
+                    // (what the delete of an expiry carries in a `document` collection is none)
                     if codec::oplog_entry_carries_state(old.value())
                         && let Ok(entry) = codec::decode_oplog_entry_body(key, old.value())
+                        && entry.meta.is_none()
                         && entry.kind.is_document()
                         && let Some(id) = &entry.doc_id
                     {

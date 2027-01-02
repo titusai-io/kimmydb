@@ -1030,7 +1030,9 @@ fn losses_of_entry(
     let Some(id) = entry.doc_id.as_ref().filter(|_| entry.kind.is_document()) else {
         return Ok(Vec::new());
     };
-    let Some(meta) = entry.meta.as_deref() else {
+    // (what the delete of an expiry carries in a `document` collection is no state)
+    let meta = entry.meta.as_deref().filter(|_| entry.place().expired_version().is_none());
+    let Some(meta) = meta else {
         return Ok(loss_of_write(db, name, entry)
             .map(|loss| (id.clone(), loss))
             .into_iter()
@@ -1060,7 +1062,8 @@ fn losses_of_row(
     limits: &mut LimitsOf,
 ) -> Result<Vec<(kimmy_core::DocId, OutLoss)>> {
     let Some(id) = record.id_for_tombstone() else { return Ok(Vec::new()) };
-    if let Some(meta) = record.meta.as_deref() {
+    let meta = record.meta.as_deref().filter(|_| record.place().expired_version().is_none());
+    if let Some(meta) = meta {
         let Some(limits) = limits.of(txn, physical)? else {
             tracing::warn!(
                 db,

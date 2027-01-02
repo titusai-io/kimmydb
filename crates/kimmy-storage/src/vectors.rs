@@ -1357,16 +1357,18 @@ impl crate::Engine {
                 let (ended_gone, kept_rows): (Vec<_>, Vec<_>) = if let Some(state) = &life_state {
                     held_after_hist.into_iter().partition(|row| {
                         row.named
-                            && row
-                                .record
-                                .as_ref()
-                                .is_some_and(|r| !r.marker && state.ended_by(&r.source_lives))
+                            && row.record.as_ref().is_some_and(|r| {
+                                !r.marker && state.ended_by(&r.source_lives, r.source_stamp())
+                            })
                     })
                 } else {
                     (Vec::new(), held_after_hist)
                 };
 
-                if life_state.as_ref().is_some_and(|state| state.ended_by(&lives)) {
+                if life_state
+                    .as_ref()
+                    .is_some_and(|state| state.ended_by(&lives, order.source_stamp))
+                {
                     for row in hist_gone {
                         renamed = true;
                         removed_keys.insert(row.key.clone());
@@ -2169,7 +2171,10 @@ impl WriteScope<'_> {
             life_state.as_ref(),
         )?;
         removed.extend(ended_removed);
-        if !marker && life_state.as_ref().is_some_and(|state| state.ended_by(&lives)) {
+        let ended = |state: &crate::vector_source::DocumentLifeState| {
+            state.ended_by(&lives, order.source_stamp)
+        };
+        if !marker && life_state.as_ref().is_some_and(ended) {
             self.after_vector_rows_removed(shadow, &removed, &Default::default());
             crate::vector_removal::Unnamed::NeverStamped.say();
             return Ok(Put::History);
@@ -2295,11 +2300,14 @@ impl WriteScope<'_> {
     /// The cleanup after a delete stamped `delete` ended the document `source` of `collection`.
     ///
     /// Under merge policy `document`, records made from a version whose whole stamp is at or below
-    /// `delete` go, the empty set of `delete` apart. Under merge policy `field`, records made from
+    /// the one that ended go, the empty set of `delete` apart: `delete` itself, or the version an expiry was decided on
+    /// ([`Self::version_ended_by`]). Under merge policy `field`, records made from
     /// ended lives (asked inside this transaction via `document_life_state_in`) go, the cleanup's
     /// own marker apart. Where any record went, the cleanup's empty set stands in its place (naming
     /// the lives found ended under `field`, none under `document`); where nothing went, nothing is
-    /// written. Returns how many records went.
+    /// written. Nor is it where all that went was of lives that an expiry put to sleep: a marker beats every set of the lives
+    /// it names, and a newer version can bring those back. Every member removes such a set as it takes the expiry
+    /// (`Engine::end_the_set_of_lives_ended_without_a_delete_in`). Returns how many records went.
     pub fn delete_vectors_a_delete_ends(
         &mut self,
         collection: &CollectionMeta,
@@ -2308,25 +2316,30 @@ impl WriteScope<'_> {
         delete: kimmy_core::Stamp,
     ) -> Result<usize> {
         let held = self.engine.read_run_in(self.txn(), shadow, source)?;
-        let (doomed_indices, lives): (Vec<usize>, Vec<kimmy_core::Stamp>) =
+        let mut ended = delete;
+        let (doomed_indices, marked, lives): (Vec<usize>, bool, Vec<kimmy_core::Stamp>) =
             match collection.merge_policy {
                 kimmy_core::MergePolicy::Document => {
-                    let indices = held
+                    let Some(version) = self.version_ended_by(collection, source, delete)? else {
+                        return Ok(0);
+                    };
+                    ended = version;
+                    let indices: Vec<usize> = held
                         .rows
                         .iter()
                         .enumerate()
                         .filter(|(_, row)| {
                             row.record.as_ref().is_some_and(|r| {
                                 row.named
-                                    && r.source_stamp() <= delete
+                                    && r.source_stamp() <= ended
                                     && !(r.is_empty_set()
-                                        && r.source_stamp() == delete
+                                        && r.source_stamp() == ended
                                         && r.set == delete.hlc)
                             })
                         })
                         .map(|(i, _)| i)
                         .collect();
-                    (indices, Vec::new())
+                    (indices, true, Vec::new())
                 }
                 kimmy_core::MergePolicy::Field => {
                     let Some(state) =
@@ -2336,18 +2349,21 @@ impl WriteScope<'_> {
                     };
                     let mut ended_lives: std::collections::BTreeSet<kimmy_core::Stamp> =
                         state.ended_lives().into_iter().collect();
-                    let mut indices = Vec::new();
+                    let (mut indices, mut marked) = (Vec::new(), false);
                     for (i, row) in held.rows.iter().enumerate() {
                         if let Some(r) = row.record.as_ref()
                             && row.named
                             && !is_cleanup_marker(r)
-                            && state.ended_by(&r.source_lives)
+                            && state.ended_by(&r.source_lives, r.source_stamp())
                         {
-                            ended_lives.extend(r.source_lives.iter().copied());
+                            if !state.expired_by_age(&r.source_lives, r.source_stamp()) {
+                                ended_lives.extend(r.source_lives.iter().copied());
+                                marked = true;
+                            }
                             indices.push(i);
                         }
                     }
-                    (indices, ended_lives.into_iter().collect())
+                    (indices, marked, ended_lives.into_iter().collect())
                 }
             };
         let doomed = doomed_indices.iter().map(|&i| &held.rows[i]);
@@ -2358,7 +2374,11 @@ impl WriteScope<'_> {
             crate::vector_removal::Cause::At(delete.hlc),
             doomed,
         )?;
-        let empty = VectorRecord::cleanup_marker(source.clone(), delete, delete.hlc, lives);
+        if !marked {
+            self.after_vector_rows_removed(shadow, &removed, &Default::default());
+            return Ok(removed.len());
+        }
+        let empty = VectorRecord::cleanup_marker(source.clone(), ended, delete.hlc, lives);
         let write = VectorWrite::encode(source, &ChunkSource::from(source), &[empty])?;
         let stored_at: std::collections::HashSet<Vec<u8>> =
             write.docs.iter().map(|c| c.key.clone()).collect();
@@ -2367,6 +2387,37 @@ impl WriteScope<'_> {
             self.put_a_set(shadow, write, true)?;
         }
         Ok(removed.len())
+    }
+
+    /// The version that the delete stamped `delete` ended of the document `source` of a `document` collection, with what that
+    /// one beats: itself, or the version an expiry was decided on ([`kimmy_core::Place`]). That is in the delete's entry, and in
+    /// its tombstone. `None` where neither is held and an older version stands: then the delete was an expiry, and what it ended
+    /// is not known here.
+    fn version_ended_by(
+        &self,
+        collection: &CollectionMeta,
+        source: &DocId,
+        delete: kimmy_core::Stamp,
+    ) -> Result<Option<kimmy_core::Stamp>> {
+        let of = |meta: Option<&[u8]>| {
+            kimmy_core::Place::of_delete(delete, meta).expired_version().unwrap_or(delete)
+        };
+        let key = crate::codec::oplog_key(&delete);
+        if let Some(raw) = self.txn().open_table(crate::tables::OPLOG)?.get(key.as_slice())? {
+            let entry = crate::codec::decode_oplog_entry(&key, raw.value())?;
+            return Ok(Some(of(entry.meta.as_deref())));
+        }
+        let key = crate::docs::doc_key(source)?;
+        let docs = self.txn().open_table(crate::tables::DOCS)?;
+        let Some(raw) = docs.get((collection.id.0, key.as_slice()))? else {
+            return Ok(Some(delete));
+        };
+        let record = crate::codec::decode_doc_record_with_meta(raw.value())?;
+        Ok(match record.stamp {
+            at if at == delete => Some(of(record.meta.as_deref())),
+            at if record.is_live() && at < delete => None,
+            _ => Some(delete),
+        })
     }
 
     /// The cleanup for a document that has gone, as the worker finds it: the stored record of `source` says what the

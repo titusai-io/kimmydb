@@ -310,7 +310,8 @@ pub struct VectorRecord {
 ///
 /// Two non-marker sets, two markers, and any pair under merge policy `document` (where non-marker
 /// records name no lives) are ordered by the whole stamp of the version they were made from (hlc,
-/// then node, then epoch) and then by the set id.
+/// then node, then epoch) and then by the set id. A marker of the cleanup after an expiry stands at the version that expiry was
+/// decided on (ADR-335), and is above every other set of that version, whenever it was made.
 ///
 /// Under merge policy `field` (a non-marker record always names at least one life), a cleanup
 /// marker and a non-marker record are ordered by the lives each names, without reading the
@@ -355,7 +356,11 @@ impl SetHead {
                     std::cmp::Ordering::Greater
                 }
             }
-            _ => self.source_stamp.cmp(&other.source_stamp).then_with(|| self.set.cmp(&other.set)),
+            _ => (self.source_stamp, self.marker, self.set).cmp(&(
+                other.source_stamp,
+                other.marker,
+                other.set,
+            )),
         }
     }
 }
@@ -1944,6 +1949,12 @@ mod tests {
         let doc_rec_high = head(200, 200, Vec::new(), false);
         assert_eq!(doc_rec_high.cmp_set(&doc_marker_low), Ordering::Greater);
         assert_eq!(doc_marker_low.cmp_set(&doc_rec_high), Ordering::Less);
+        // The marker of an expiry stands at the version that one ended: above a set of it that was made later by a member that
+        // had not heard of the expiry, and below one of the next version.
+        let expired = head(200, 150, Vec::new(), true);
+        assert_eq!(expired.cmp_set(&doc_rec_high), Ordering::Greater);
+        assert_eq!(doc_rec_high.cmp_set(&expired), Ordering::Less);
+        assert_eq!(expired.cmp_set(&head(201, 1, Vec::new(), false)), Ordering::Less);
 
         // Serialization: cleanup_marker sets marker=true, empty_set sets marker=false (omitted).
         let mk = VectorRecord::cleanup_marker(DocId::Int64(1), st(100), Hlc::new(100, 0), vec![l1]);

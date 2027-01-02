@@ -455,8 +455,12 @@ impl Engine {
                         slot.earliest_after = Some(entry);
                     }
                 } else {
-                    // ...and the last one seen at or before it is the latest.
-                    slot.latest_at_or_before = Some(entry);
+                    // ...and of those at or before it the one that stood is the latest: the last one seen, but for an
+                    // expiry that is newer and had not seen it.
+                    let stands = |held: &OplogEntry| entry.place() > held.place();
+                    if slot.latest_at_or_before.as_ref().is_none_or(stands) {
+                        slot.latest_at_or_before = Some(entry);
+                    }
                 }
             }
         }
@@ -533,7 +537,9 @@ impl Engine {
                     crate::vector_rewind::ParentAtTarget::Absent
                 }
                 Planned::Entry(Some(entry)) if entry.kind == OpKind::Delete => {
-                    crate::vector_rewind::ParentAtTarget::Tombstone(entry.stamp)
+                    crate::vector_rewind::ParentAtTarget::Tombstone(
+                        entry.place().expired_version().unwrap_or(entry.stamp),
+                    )
                 }
                 Planned::Entry(Some(entry)) => {
                     crate::vector_rewind::ParentAtTarget::Live(entry.stamp)
@@ -584,7 +590,15 @@ impl Engine {
                             Ok(if live {
                                 crate::vector_rewind::ParentAtTarget::Live(stamp)
                             } else {
-                                crate::vector_rewind::ParentAtTarget::Tombstone(stamp)
+                                let ended = if parent.merge_policy != MergePolicy::Field {
+                                    codec::decode_doc_record_with_meta(raw.value())?
+                                        .place()
+                                        .expired_version()
+                                        .unwrap_or(stamp)
+                                } else {
+                                    stamp
+                                };
+                                crate::vector_rewind::ParentAtTarget::Tombstone(ended)
                             })
                         }
                         None => Ok(crate::vector_rewind::ParentAtTarget::Absent),
@@ -607,7 +621,9 @@ impl Engine {
                         },
                     };
                     // No state of the document at the target: none of its lives is heard of.
-                    Ok(state.is_none_or(|state| state.unheard(&record.source_lives)))
+                    Ok(state.is_none_or(|state| {
+                        state.unheard(&record.source_lives, record.source_stamp())
+                    }))
                 },
                 &mut unrecoverable,
             )?
@@ -783,9 +799,11 @@ impl Engine {
                                 collection_id,
                                 &key,
                                 &codec::encode_doc_record(&match &entry.doc_id {
-                                    Some(id) => {
-                                        kimmy_core::DocRecord::tombstone_of(entry.stamp, id)
-                                    }
+                                    Some(id) => kimmy_core::DocRecord::tombstone_carrying(
+                                        entry.stamp,
+                                        id,
+                                        entry.meta.as_deref(),
+                                    ),
                                     None => kimmy_core::DocRecord::tombstone(entry.stamp),
                                 }),
                             )?;

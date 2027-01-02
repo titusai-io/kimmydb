@@ -8,7 +8,7 @@
 //! against the shadow's floor and record, which stays as it is.
 
 use bson::Document;
-use kimmy_core::merge_state::{JoinOptions, MergeState, Path};
+use kimmy_core::merge_state::{JoinOptions, MergeState, Path, cov};
 use kimmy_core::{
     CollectionId, DocId, Epoch, Hlc, MergePolicy, NodeId, OplogEntry, SourceVersion, Stamp,
     Unstamped, VectorConfig, VectorRecord, database_drop_id,
@@ -23,15 +23,17 @@ use crate::{Engine, codec, field_write, tables};
 /// path is a prefix of, equal to, or an extension of one of `paths`, every one of them where no path is given, `_id`
 /// apart. A cell above a field's path can supply its text, and one below makes the field a map; where in doubt this
 /// counts, which costs one more embedding, where the other error serves removed text. No delete counts: no stored state
-/// holds a dead life with a cell, so taking a delete out of one brings no text back. `None` where no cell is counted.
+/// holds a dead life with a cell, so taking a delete out of one brings no text back. A cell of a life that an expiry has put
+/// to sleep does not count ([`MergeState::asleep`]): nobody reads it. `None` where no cell is counted.
 ///
 /// **It names how the embedding worker reads a field** (every value reachable at the path, following arrays, keeping
 /// strings and arrays of strings). A change to that is a change to this.
 pub fn oldest_counted_cell(state: &MergeState, paths: &[String]) -> Option<Hlc> {
     let fields: Vec<Vec<&str>> =
         paths.iter().map(|path| kimmy_core::path::segments(path)).collect();
-    let counted = |path: &Path| {
-        if is_the_id(path) {
+    let asleep = state.asleep();
+    let counted = |life: &kimmy_core::merge_state::MStamp, path: &Path| {
+        if is_the_id(path) || asleep.contains(life) {
             return false;
         }
         // `zip` ends with the shorter: prefix, equal or extension are one test.
@@ -41,12 +43,12 @@ pub fn oldest_counted_cell(state: &MergeState, paths: &[String]) -> Option<Hlc> 
     let registers = state
         .regs
         .iter()
-        .filter(|((_, path), _)| counted(path))
+        .filter(|((life, path), _)| counted(life, path))
         .map(|(_, register)| register.stamp.hlc);
     let slots = state
         .slots
         .iter()
-        .filter(|((_, path, _, _), _)| counted(path))
+        .filter(|((life, path, _, _), _)| counted(life, path))
         .map(|(_, slot)| slot.stamp.hlc);
     registers.chain(slots).min()
 }
@@ -142,47 +144,76 @@ pub(crate) struct DocumentLifeState {
     options: kimmy_core::merge_state::JoinOptions,
 }
 
+/// What a stored state says of a life that a vector record names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifeRead {
+    Alive,
+    /// It has ended for everybody.
+    Ended,
+    /// An expiry ended it, and had seen the version that the record is of. Its vectors go; the life does not say of those of a
+    /// version the expiry had not seen that they have ended.
+    Expired,
+    /// This member has not heard of it, or not of the version that the record is of.
+    Unheard,
+}
+
 impl DocumentLifeState {
-    /// Whether a record naming `lives` was made from ended lives on this member.
+    /// What the state says of each of the `lives` that a record of the version `source` names.
     ///
-    /// A record is made from ended lives when it names at least one life and **every** life it
-    /// names is ended here: held as dead in the stored state, or absent from the stored state with
-    /// an HLC strictly below the state's horizon, or absent because it is spent (ADR-321). Any other
-    /// life absent from the state at or above the horizon is not judged — this member lags and keeps
-    /// the record.
-    pub(crate) fn ended_by(&self, lives: &[Stamp]) -> bool {
-        if lives.is_empty() {
-            return false;
-        }
+    /// A life has ended when it is held as dead, or absent with an HLC strictly below the state's horizon, or absent because it
+    /// is spent (ADR-321). For one that an expiry covers the version decides: that ends what it had seen, and a newer version
+    /// brings the life back (ADR-335). Any other life that is absent is not heard of: this member lags.
+    pub(crate) fn read_lives(&self, lives: &[Stamp], source: Stamp) -> Vec<LifeRead> {
         let alive: std::collections::BTreeSet<_> =
             self.state.alive(&self.options).into_iter().collect();
         let horizon = self.state.horizon(&self.options);
-        lives.iter().all(|&stamp| {
-            let life = mstamp_of(stamp);
-            if self.state.lives.contains_key(&life) {
-                !alive.contains(&life)
+        let expired = self.state.expired();
+        let saw = |stamp| expired.as_ref().is_some_and(|saw| cov(saw, &stamp));
+        let of_expired = match saw(mstamp_of(source)) {
+            true => LifeRead::Expired,
+            false => LifeRead::Unheard,
+        };
+        let read = |stamp: &Stamp| {
+            let life = mstamp_of(*stamp);
+            let listed = self.state.lives.contains_key(&life);
+            if alive.contains(&life) {
+                LifeRead::Alive
+            } else if self.state.dead.contains(&life)
+                || !listed && (stamp.hlc < horizon || self.state.has_spent(&life))
+            {
+                LifeRead::Ended
+            } else if saw(life) {
+                of_expired
+            } else if listed {
+                LifeRead::Ended
             } else {
-                stamp.hlc < horizon || self.state.has_spent(&life)
+                LifeRead::Unheard
             }
-        })
+        };
+        lives.iter().map(read).collect()
     }
 
-    /// Whether a record naming `lives` names a life this member has not heard of (AS-1): one absent from the stored
-    /// state with an HLC at or above the state's horizon. A life the state holds, alive or dead, is heard of, and so is
-    /// an absent one that is below the horizon or spent (ADR-321), which [`Self::ended_by`] reads as ended.
+    /// Whether a record of the version `source` naming `lives` was made from ended lives on this member: it names at least one
+    /// life and **every** life it names has ended here ([`Self::read_lives`]).
+    pub(crate) fn ended_by(&self, lives: &[Stamp], source: Stamp) -> bool {
+        let ended = |read| matches!(read, LifeRead::Ended | LifeRead::Expired);
+        !lives.is_empty() && self.read_lives(lives, source).into_iter().all(ended)
+    }
+
+    /// Whether the vectors of the version `source` naming `lives`, which have ended, did so by an expiry for one of the lives.
+    pub(crate) fn expired_by_age(&self, lives: &[Stamp], source: Stamp) -> bool {
+        self.read_lives(lives, source).contains(&LifeRead::Expired)
+    }
+
+    /// Whether a record of the version `source` naming `lives` names a life this member has not heard of (AS-1,
+    /// [`LifeRead::Unheard`]).
     ///
     /// "Any" and not "every": a record that names one life this member lacks cannot be judged against what it holds,
     /// whatever else it names. The lives one set names need not end together: of two first inserts, the newer ends the
     /// older with no delete (AS-7), so a set of both an upsert's life and a lost insert's can rank above or below a set
     /// this member holds on what the life it lacks turns out to be.
-    pub(crate) fn unheard(&self, lives: &[Stamp]) -> bool {
-        let horizon = self.state.horizon(&self.options);
-        lives.iter().any(|&stamp| {
-            let life = mstamp_of(stamp);
-            !self.state.lives.contains_key(&life)
-                && stamp.hlc >= horizon
-                && !self.state.has_spent(&life)
-        })
+    pub(crate) fn unheard(&self, lives: &[Stamp], source: Stamp) -> bool {
+        self.read_lives(lives, source).contains(&LifeRead::Unheard)
     }
 
     /// The lives alive in this stored state, in stamp order.
@@ -190,14 +221,15 @@ impl DocumentLifeState {
         self.state.alive(&self.options).into_iter().map(life_stamp).collect()
     }
 
-    /// The lives held by this stored state that are ended (not alive), in stamp order.
+    /// The lives held by this stored state that have ended for everybody, in stamp order: neither alive nor put to sleep by an
+    /// expiry, which a newer version can bring back.
     pub(crate) fn ended_lives(&self) -> Vec<Stamp> {
-        let alive: std::collections::BTreeSet<_> =
-            self.state.alive(&self.options).into_iter().collect();
+        let mut standing = self.state.asleep();
+        standing.extend(self.state.alive(&self.options));
         self.state
             .lives
             .keys()
-            .filter(|life| !alive.contains(*life))
+            .filter(|life| !standing.contains(*life))
             .map(|life| life_stamp(*life))
             .collect()
     }
@@ -225,10 +257,13 @@ fn is_the_id(path: &Path) -> bool {
 /// of no counted cell holds no text a floor takes, and stays without.
 fn source_oldest(state: &MergeState, paths: &[String]) -> Option<Hlc> {
     oldest_counted_cell(state, paths).or_else(|| {
+        let asleep = state.asleep();
         state
             .regs
             .iter()
-            .filter(|((_, path), _)| paths.is_empty() && is_the_id(path))
+            .filter(|((life, path), _)| {
+                paths.is_empty() && is_the_id(path) && !asleep.contains(life)
+            })
             .map(|(_, register)| register.stamp.hlc)
             .min()
     })
@@ -946,7 +981,7 @@ impl Engine {
     ) -> Result<bool> {
         Ok(self
             .document_life_state_in(txn, parent, &record.source)?
-            .is_some_and(|state| state.ended_by(&record.source_lives)))
+            .is_some_and(|state| state.ended_by(&record.source_lives, record.source_stamp())))
     }
 
     /// Whether the chunk `record`, of the shadow `shadow`, was made from what its parent's bound has ended: the test

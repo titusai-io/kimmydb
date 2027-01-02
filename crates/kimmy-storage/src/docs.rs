@@ -3463,14 +3463,16 @@ impl Engine {
                 (Some(prior), Some(floor)) => prior.drop_at_or_below(floor.cut()),
                 _ => false,
             };
-            // AS-7: the lives the state held dead, and its deletes, before the join, where the document has vectors, to
-            // tell a life the join ends with no delete (an insert lost to a newer first insert). A life a delete ends is
-            // marked dead too, and the cleanup after the delete owes its set a marker: a join that brings a delete is
-            // left to it.
-            let dead_before = coll.vector.is_some().then(|| match prior.as_ref() {
-                Some(state) => {
-                    (state.dead.clone(), state.deletes.keys().copied().collect::<Vec<_>>())
-                }
+            // AS-7: the lives the state held dead, those that stood, and its deletes, before the join, where the document
+            // has vectors, to tell a life the join ends with no delete (an insert lost to a newer first insert) or with an
+            // expiry. A life a delete ends is marked dead too, and the cleanup after the delete owes its set a marker: a join
+            // that brings a delete is left to it.
+            let before = coll.vector.is_some().then(|| match prior.as_ref() {
+                Some(state) => (
+                    state.dead.clone(),
+                    state.alive_lives().collect::<Vec<_>>(),
+                    state.full_deletes().copied().collect::<Vec<_>>(),
+                ),
                 None => Default::default(),
             });
             let writer = self.field_writer(coll)?;
@@ -3520,11 +3522,13 @@ impl Engine {
                 &key,
                 &codec::encode_doc_record(&record),
             )?;
-            let ends_a_life = match &dead_before {
-                Some((dead, deletes)) if joined.changed => {
+            let ends_a_life = match &before {
+                Some((dead, stood, deletes)) if joined.changed => {
                     let after = field_write::load_to_delete(Some(&joined.meta))?;
-                    after.dead.iter().any(|life| !dead.contains(life))
-                        && after.deletes.keys().all(|delete| deletes.contains(delete))
+                    let stands: Vec<_> = after.alive_lives().collect();
+                    (after.dead.iter().any(|life| !dead.contains(life))
+                        || after.has_expiry() && stood.iter().any(|life| !stands.contains(life)))
+                        && after.full_deletes().all(|delete| deletes.contains(delete))
                 }
                 _ => false,
             };
@@ -4438,17 +4442,19 @@ pub(crate) fn record_stamp(
 }
 
 /// The hash of the merged state a record carries without its loss records (`MergeState::loss_free_hash_of` of
-/// its meta). `None` for a record with no meta. Every etag and every conditional check hashes this, so a loss
-/// record that arrives moves neither.
+/// its meta). `None` for a record with no meta, and for the tombstone of an expiry in a `document` collection, whose meta is
+/// no state. Every etag and every conditional check hashes this, so a loss record that arrives moves neither.
 pub(crate) fn state_hash_of(record: Option<&DocRecord>) -> Option<kimmy_core::StateHash> {
-    let meta = record?.meta.as_deref()?;
+    let record = record.filter(|record| record.place().expired_version().is_none())?;
+    let meta = record.meta.as_deref()?;
     kimmy_core::merge_state::MergeState::loss_free_hash_of(meta).ok()
 }
 
 /// The version identity an oplog entry's write produced: the stamp, and for a `field` entry the
 /// hash of the merged state it carries.
 pub(crate) fn version_of_entry(entry: &OplogEntry) -> kimmy_core::DocVersion {
-    match entry.meta.as_deref().map(kimmy_core::merge_state::MergeState::loss_free_hash_of) {
+    let meta = entry.meta.as_deref().filter(|_| entry.place().expired_version().is_none());
+    match meta.map(kimmy_core::merge_state::MergeState::loss_free_hash_of) {
         Some(Ok(hash)) => kimmy_core::DocVersion::Etag(entry.stamp, hash),
         _ => kimmy_core::DocVersion::Stamp(entry.stamp),
     }

@@ -59,10 +59,12 @@ pub fn late_cells(
     cut: usize,
 ) -> Vec<LateCell> {
     let want = |stamp: &MStamp| stamp > after && only.is_none_or(|only| only == stamp);
+    // What an expiry ended was lost to that, and is reported as its delete.
+    let asleep = state.asleep();
     let mut out: BTreeMap<(LossAt, MStamp), Option<LossValue>> = BTreeMap::new();
     for ((life, path), reg) in &state.regs {
         // `_id` is no cell: every event names the document by its key
-        if path.names().eq(["_id"]) {
+        if path.names().eq(["_id"]) || asleep.contains(life) {
             continue;
         }
         let lost = match reg.value {
@@ -75,8 +77,8 @@ pub fn late_cells(
                 .or_insert_with(|| Some(cut_value(&reg.value, cut)));
         }
     }
-    for ((_, path, _, _), slot) in &state.slots {
-        if want(&slot.stamp) {
+    for ((life, path, _, _), slot) in &state.slots {
+        if want(&slot.stamp) && !asleep.contains(life) {
             out.entry((LossAt::Field(path.clone()), slot.stamp))
                 .or_insert_with(|| Some(LossValue::Total(slot.total)));
         }

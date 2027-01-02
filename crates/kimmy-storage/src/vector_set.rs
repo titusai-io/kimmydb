@@ -318,10 +318,9 @@ impl crate::Engine {
         };
         let (gone, kept): (Vec<RunRow>, Vec<RunRow>) = held.rows.into_iter().partition(|row| {
             row.named
-                && row
-                    .record
-                    .as_ref()
-                    .is_some_and(|record| !record.marker && state.ended_by(&record.source_lives))
+                && row.record.as_ref().is_some_and(|record| {
+                    !record.marker && state.ended_by(&record.source_lives, record.source_stamp())
+                })
         });
         let removed = self.remove_vector_rows_in(
             txn,
@@ -374,8 +373,9 @@ impl crate::Engine {
             (held, Vec::new())
         };
         let door = if !incoming.marker
-            && life_state.as_ref().is_some_and(|state| state.ended_by(&incoming.source_lives))
-        {
+            && life_state.as_ref().is_some_and(|state| {
+                state.ended_by(&incoming.source_lives, incoming.source_stamp())
+            }) {
             Door::EndedLives
         } else {
             let incoming_head = incoming.set_head();
@@ -482,7 +482,7 @@ impl crate::Engine {
         incoming: &VectorRecord,
         state: &crate::vector_source::DocumentLifeState,
     ) -> Result<bool> {
-        if incoming.marker || state.ended_by(&incoming.source_lives) {
+        if incoming.marker || state.ended_by(&incoming.source_lives, incoming.source_stamp()) {
             return Ok(false);
         }
         let held = self.read_run_in(txn, shadow, &incoming.source)?;
@@ -497,7 +497,8 @@ impl crate::Engine {
                 .filter(|row| {
                     !(row.named
                         && row.record.as_ref().is_some_and(|record| {
-                            !record.marker && state.ended_by(&record.source_lives)
+                            !record.marker
+                                && state.ended_by(&record.source_lives, record.source_stamp())
                         }))
                 })
                 .collect(),

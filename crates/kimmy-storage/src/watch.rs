@@ -3554,18 +3554,32 @@ impl Engine {
                     None => None,
                 };
                 // **N1-D** (plan 3.5.4), below the resume's boundary: does a document stand? Where one does,
-                // the entry is sent only if its stamp is not below the record's (the apply's own order, the full
-                // stamp), and every older entry is passed over, a delete among them. Where none does (a tombstone, or
+                // the entry is sent only if it does not stand below the record (the apply's own order,
+                // `kimmy_core::Place`), and every older entry is passed over, a delete among them: an expiry too that had not
+                // seen the document, whatever its stamp. Where none does (a tombstone, or
                 // no record), every delete is sent and anything else is passed over. In the transaction that read the
                 // mark above, so a sweep's removal ends the stream rather than reading as no record.
                 if judged {
                     let sent = match record {
-                        Some((stamp, true)) => entry.stamp >= stamp,
+                        Some((stamp, true)) => entry.place() >= kimmy_core::Place::at(stamp),
                         Some((_, false)) | None => is_delete,
                     };
                     if !sent {
                         return Ok((Told::PassedOver, found));
                     }
+                }
+                // Even without a boundary (a live keeping webhook or live stream), an expiry that
+                // a standing version with an older stamp outlived must not emit a trailing delete
+                // after that version's replace (ADR-335).
+                if is_delete
+                    && entry.place().expired_version().is_some()
+                    && matches!(
+                        record,
+                        Some((stamp, true))
+                            if stamp < entry.stamp && entry.place() < kimmy_core::Place::at(stamp)
+                    )
+                {
+                    return Ok((Told::PassedOver, found));
                 }
                 if is_delete {
                     match record {
@@ -3767,6 +3781,34 @@ impl Engine {
             }
             Told::Ended(_) => ShownForDelivery::default(),
         })
+    }
+
+    /// Whether the delete `entry` is an expiry of a document that stands here by a version that had not seen it (ADR-335): a
+    /// newer version came first, or came back. Such an expiry ended nothing that a receiver should let go of, and no later event
+    /// need say so. One that ended the standing document before it was made again was a delete like any other.
+    pub fn is_an_expiry_outlived(&self, entry: &OplogEntry) -> Result<bool> {
+        let (OpKind::Delete, Some(id)) = (entry.kind, &entry.doc_id) else { return Ok(false) };
+        let txn = self.consumer_read()?;
+        let row = {
+            let rows = txn.open_table(tables::COLLECTIONS)?;
+            self.row_by_id_in(&rows, txn.seen(), entry.collection)?
+        };
+        let Some(row) = row else { return Ok(false) };
+        let key = crate::docs::doc_key(id)?;
+        let docs = txn.open_table(tables::DOCS)?;
+        let Some(raw) = docs.get((row.id.0, key.as_slice()))? else { return Ok(false) };
+        if row.merge_policy != MergePolicy::Field {
+            if entry.place().expired_version().is_none() {
+                return Ok(false);
+            }
+            let (stamp, live) = codec::doc_record_header(raw.value())?;
+            return Ok(live && stamp < entry.stamp && entry.place() < kimmy_core::Place::at(stamp));
+        }
+        let record = codec::decode_doc_record_with_meta(raw.value())?;
+        if record.deleted {
+            return Ok(false);
+        }
+        self.read_state(record.meta.as_deref(), |state| state.outlives(&entry.stamp.into()))
     }
 
     /// Whether `id` was buried by a register replacement (`Visible::Bound` now serving its logical

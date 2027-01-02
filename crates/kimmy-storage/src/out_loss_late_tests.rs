@@ -512,6 +512,18 @@ fn a_late_delete_is_reported_with_no_image() {
     let held = records(&m, Carried::Records);
     assert_eq!(held.len(), 1, "one record");
     assert_eq!(held[0].loss, the_record_of(&delete, None, false));
+    // an expiry in a `document` collection carries the version it ended, which is no state of a `field` document
+    let (m, _d, bind) = flipped(&w);
+    let mut delete = OplogEntry {
+        kind: OpKind::Delete,
+        body: None,
+        ..write_to(&w, identity(), bind.stamp.hlc.wall_ms + 5)
+    };
+    delete.meta = Some(kimmy_core::Place::meta(delete.stamp, bind.stamp));
+    window(&m, std::slice::from_ref(&delete));
+    let held = records(&m, Carried::Records);
+    assert_eq!(held.len(), 1, "one record");
+    assert_eq!(held[0].loss, the_record_of(&delete, None, false));
 }
 
 /// An event that lowers the stamp a physical's writes are late from judges the writes held between the two: a write below the

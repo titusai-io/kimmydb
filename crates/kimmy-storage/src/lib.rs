@@ -516,6 +516,9 @@ mod carried_delete_join_tests;
 mod expiry_form_tests;
 
 #[cfg(test)]
+mod expiry_reader_tests;
+
+#[cfg(test)]
 mod sweep_tombstone_tests;
 
 #[cfg(test)]

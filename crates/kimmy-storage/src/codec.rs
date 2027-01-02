@@ -872,8 +872,9 @@ pub fn encode_oplog_entry(entry: &OplogEntry) -> Vec<u8> {
     out
 }
 
-/// Whether an encoded oplog entry carries a merge state: the entry of a `field` collection does, and one of a
-/// `document` collection does not, which its version byte says before anything else is read.
+/// Whether an encoded oplog entry carries a merge state, which its version byte says before anything else is read: the entry
+/// of a `field` collection does. One of a `document` collection does not, but for the delete of an expiry: what that carries
+/// is no document's state, and [`decode_oplog_entry_body`] gives it.
 pub fn oplog_entry_carries_state(input: &[u8]) -> bool {
     matches!(input.first(), Some(&(META_FORMAT_VERSION | FRESH_FORMAT_VERSION)))
 }
@@ -919,7 +920,8 @@ pub(crate) fn state_left_out(entry: &OplogEntry, hash: &[u8; HASH_LEN]) -> Resul
 }
 
 /// The entry without its merge state, for a reader that shows the change and joins nothing: `meta` is `None` in the
-/// result, and nothing is built or copied for it.
+/// result, and nothing is built or copied for it. The version that an expiry names in a `document` collection stays: it says
+/// what the delete ended ([`OplogEntry::place`]).
 pub fn decode_oplog_entry_body(key: &[u8], input: &[u8]) -> Result<OplogEntry> {
     Ok(decode_oplog_entry_inner(key, input, false)?.0)
 }
@@ -941,8 +943,14 @@ fn decode_oplog_entry_inner(
     };
     let body = take_opt_bytes(&mut input)?;
     let (meta, left_out) = match form {
-        _ if !keep_meta => (None, None),
         Form::Without => (None, None),
+        Form::Stored if !keep_meta && kind == OpKind::Delete => {
+            let meta = take_bytes(&mut input)?;
+            let names_a_version =
+                kimmy_core::Place::of_delete(stamp, Some(meta)).expired_version().is_some();
+            (names_a_version.then(|| meta.to_vec()), None)
+        }
+        _ if !keep_meta => (None, None),
         Form::Stored => (Some(take_bytes(&mut input)?.to_vec()), None),
         Form::Fresh => (None, Some(take_hash(&mut input)?)),
     };

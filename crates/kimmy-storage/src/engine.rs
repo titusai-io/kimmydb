@@ -12188,12 +12188,14 @@ pub(crate) fn drop_superseded_covered_marks(txn: &crate::capture::Txn) -> Result
             // that stands says nothing about whether the entry's own writes are in it, so its
             // mark is never dropped by the stamp test (Step 3: the entry is asked for until
             // the vectors cover it, and kept when it arrives).
-            if codec::oplog_entry_carries_state(raw.value()) {
+            if codec::oplog_entry_carries_state(raw.value()) && entry.meta.is_none() {
                 continue;
             }
             let doc_key = crate::docs::doc_key(id)?;
             let superseded = match docs.get((entry.collection.0, doc_key.as_slice()))? {
-                Some(current) => codec::decode_doc_record(current.value())?.stamp.wins_over(&stamp),
+                Some(current) => {
+                    codec::decode_doc_record_with_meta(current.value())?.place() > entry.place()
+                }
                 None => false,
             };
             if superseded {

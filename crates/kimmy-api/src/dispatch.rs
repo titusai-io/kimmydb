@@ -3154,6 +3154,13 @@ fn assemble(
             }
             break;
         }
+        // Told of an expiry that a newer version outlived, a receiver would let go of a document that stands. (A keeping one is
+        // sent the document instead.) It is covered as an entry that is not wanted is.
+        if keeping.is_none() && engine.is_an_expiry_outlived(entry)? {
+            out.stamps.push(entry.stamp);
+            out.passed_over += 1;
+            continue;
+        }
         let shown = if let Some(frame) = keeping {
             engine.shown_for_delivery(entry, frame.boundary)?
         } else if entry.kind.is_loss_record() {

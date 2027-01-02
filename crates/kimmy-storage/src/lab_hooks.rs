@@ -198,8 +198,8 @@ impl crate::Engine {
         let Ok(Some(raw)) = docs.get((entry.collection.0, key.as_slice())) else {
             return true;
         };
-        match crate::codec::decode_doc_record(raw.value()) {
-            Ok(held) => entry.stamp.wins_over(&held.stamp),
+        match crate::codec::decode_doc_record_with_meta(raw.value()) {
+            Ok(held) => entry.place() > held.place(),
             Err(_) => true,
         }
     }
