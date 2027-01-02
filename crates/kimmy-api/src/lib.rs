@@ -203,7 +203,7 @@ pub fn state_with_all_policies(
         out_stage_budget: parking_lot::Mutex::new(None),
         max_semantic_subscriptions: std::sync::OnceLock::new(),
         semantic_watches: Default::default(),
-        semantic_cap_lock: parking_lot::Mutex::new(()),
+        semantic_cap_lock: tokio::sync::Mutex::new(()),
         walk_permits: Arc::new(tokio::sync::Semaphore::new(
             std::thread::available_parallelism().map(usize::from).unwrap_or(4).max(2),
         )),

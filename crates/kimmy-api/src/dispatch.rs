@@ -3631,16 +3631,18 @@ pub fn subscription_counts(
             return Ok(counts);
         };
         // For a scrape of `/metrics`, which is a request.
-        state.engine.for_each_doc_or_undecodable(
+        // No record is decoded: a filter decoded for each of many scrapes at one time ended a
+        // small member.
+        state.engine.for_each_body_or_unreadable(
             &meta,
             kimmy_storage::WalkScope::Request,
-            |_key, document| {
-                let Some(document) = document else {
+            |_key, body| {
+                let Some(record) = body.and_then(decodable) else {
                     counts.unreadable += 1;
                     return Ok(true);
                 };
                 counts.active += 1;
-                if let Ok(id) = document.get_str("_id") {
+                if let Ok(id) = record.get_str("_id") {
                     counts.waiting += u64::from(waiting.contains(id));
                     counts.unreachable += u64::from(unreachable.contains(id));
                 }
@@ -3649,6 +3651,46 @@ pub fn subscription_counts(
         )?;
         Ok(counts)
     })
+}
+
+/// The record of `body`, where all of its BSON values can be read without decoding into a
+/// [`bson::Document`].
+pub(crate) fn readable_body(body: &[u8]) -> Option<&bson::RawDocument> {
+    fn reads(value: bson::RawBsonRef) -> bool {
+        match value {
+            bson::RawBsonRef::Document(of) => all(of),
+            bson::RawBsonRef::Array(of) => of.into_iter().all(|value| value.is_ok_and(reads)),
+            bson::RawBsonRef::JavaScriptCodeWithScope(code) => all(code.scope),
+            _ => true,
+        }
+    }
+    fn all(record: &bson::RawDocument) -> bool {
+        record.iter().all(|field| field.is_ok_and(|(_, value)| reads(value)))
+    }
+    let record = bson::RawDocument::from_bytes(body).ok()?;
+    all(record).then_some(record)
+}
+
+/// Whether a raw `_id` field is a valid [`kimmy_core::DocId`] type (matching
+/// [`kimmy_core::DocId::try_from_bson`] without heap allocation).
+fn valid_raw_id(id: bson::RawBsonRef<'_>) -> bool {
+    match id {
+        bson::RawBsonRef::ObjectId(_)
+        | bson::RawBsonRef::String(_)
+        | bson::RawBsonRef::Int32(_)
+        | bson::RawBsonRef::Int64(_)
+        | bson::RawBsonRef::Binary(_) => true,
+        bson::RawBsonRef::Decimal128(d) => {
+            kimmy_core::DocId::try_from_bson(&bson::Bson::Decimal128(d)).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// The record of `body`, where all of it can be read and its `_id` is a valid
+/// [`kimmy_core::DocId`]: what decoding it asks, without what it takes.
+pub(crate) fn decodable(body: &[u8]) -> Option<&bson::RawDocument> {
+    readable_body(body).filter(|record| record.get("_id").ok().flatten().is_some_and(valid_raw_id))
 }
 
 /// [`subscription_counts`]' answer.
@@ -3824,7 +3866,8 @@ fn load_jobs(state: &SharedState) -> kimmy_storage::Result<Vec<Job>> {
     )?;
     let mut standing = Vec::with_capacity(jobs.len());
     for job in jobs {
-        if state.engine.get(&meta, &kimmy_core::DocId::String(job.id.clone()))?.is_some() {
+        let id = kimmy_core::DocId::String(job.id.clone());
+        if state.engine.with_body(&meta, &id, |body| body.is_some())? {
             standing.push(job);
         }
     }
@@ -4264,8 +4307,9 @@ async fn dispatch_round_owned(
         std::collections::HashMap::new();
     // The class's heartbeat for this pass (ADR-213): what it did locally, so a
     // pass that failed locally and succeeded at nothing is a bad cycle, and how
-    // many subscriptions it owns.
-    class_step::phase(Phase::Local);
+    // many subscriptions it owns. Wait for read room in `WriterGate` so queued
+    // HTTP traffic does not count against `LOCAL_BOUND`, then enter `Local` once
+    // the pass starts reading.
     let mut local_faults = 0u64;
     let mut local_oks = 0u64;
 
@@ -4281,6 +4325,19 @@ async fn dispatch_round_owned(
     // read failed was not measured, and a backlog without it would be a
     // healthy value after a failed read (ADR-187).
     let mut read_failed = false;
+    // The pass reads each registration whole, so it waits for the room that the longest of them
+    // takes, before anything else: a filter read here while others read one ended a small member.
+    // A registry that cannot be read is for the plan below to report.
+    class_step::phase(Phase::WriterGate);
+    let mut room = match registry(&state.engine) {
+        Ok(Some(meta)) => {
+            crate::webhooks::room_for_longest(state, &meta, kimmy_storage::WalkScope::Background)
+                .await
+                .unwrap_or(None)
+        }
+        _ => None,
+    };
+    class_step::phase(Phase::Local);
     // Off the async worker, whole (ADR-199): the registry, each
     // subscription's progress and its oplog window are walks, subscriptions
     // are a client's to add, and the plan awaits nothing, so one hand-off
@@ -4332,6 +4389,10 @@ async fn dispatch_round_owned(
                 class_step::local_fault();
                 return StopReason::LocalFault;
             }
+        }
+        // Kept to the end of the plan only where a record is read whole again in it.
+        if !jobs.iter().any(|job| job.filter_apart) {
+            room = None;
         }
         let live: std::collections::HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
         backoff.prune(&live);
@@ -5648,6 +5709,7 @@ async fn dispatch_round_owned(
         class_step::with_cell(|cell| cell.set_owned(owned_jobs));
         StopReason::None
     });
+    drop(room);
     if stop_reason != StopReason::None {
         return RoundReport {
             outcome,
@@ -7446,6 +7508,42 @@ pub(crate) mod tests {
             assert!(again.filter_apart && again.filter.is_some());
             assert_eq!((again.id, again.url), (apart.id.clone(), apart.url.clone()));
         }
+    }
+
+    /// A pass reads each registration whole. Where one is long it waits for the room to read it, as
+    /// the requests that read it do.
+    #[tokio::test]
+    async fn a_pass_waits_for_room_to_read_a_long_registration() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        let numbers: Vec<i64> = (0..40_000).collect();
+        let record = bson::doc! {
+            "url": "http://127.0.0.1:9/hook", "secret": "s", "database": "shop",
+            "collection": "orders", "operations": ["insert"],
+            "filter": { "n": { "$in": numbers } },
+        };
+        subscribe(&state, "wh_long", record);
+        let client = reqwest::Client::new();
+        let policy = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let me = node(1);
+        let live = BTreeSet::from([me]);
+        let mut backoff = Backoff::default();
+        let room = state.filter_memory().room_to_read(usize::MAX).await;
+        let mut pass = std::pin::pin!(dispatch_once(
+            &state,
+            &client,
+            &policy,
+            me,
+            &live,
+            &mut backoff,
+            Limits::default()
+        ));
+        let waited = tokio::time::timeout(Duration::from_millis(200), &mut pass).await;
+        assert!(waited.is_err(), "the pass read the record without room");
+        drop(room);
+        tokio::time::timeout(Duration::from_secs(5), pass).await.expect("the pass ends");
     }
 
     /// No subscription is stopped: a subscription whose stored record carries a `state` of `invalidated`, which only an
@@ -9947,7 +10045,7 @@ pub(crate) mod tests {
             "root",
             vec![kimmy_auth::Grant::superuser()],
         ));
-        let all = crate::webhooks::list(state, &root, "shop", "orders")
+        let all = crate::webhooks::tests::list(state, &root, "shop", "orders")
             .expect("CLAIM (setup read): the API answers the list");
         all["webhooks"]
             .as_array()

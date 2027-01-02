@@ -45,6 +45,7 @@ const STOP_AWARE_WALKS: &[&str] = &[
     "docs::Engine::for_each_doc_or_undecodable_in",
     // The registry of webhooks, read undecoded for its listing.
     "docs::Engine::for_each_body",
+    "docs::Engine::for_each_body_or_unreadable",
     "docs::Engine::for_each_version_after",
     // Summary worker coverage scans of live documents with full RecordView metadata.
     "summaries::Engine::for_each_doc_view",

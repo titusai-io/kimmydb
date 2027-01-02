@@ -1,5 +1,5 @@
-//! What the listing and the removal of a webhook with a long filter allocate, measured with a
-//! counting allocator. An earlier release can have left such a webhook, which decoded takes a tenth
+//! What the listing, the removal and the counts of a webhook with a long filter allocate, measured
+//! with a counting allocator. An earlier release can have left such a webhook, which decoded takes a tenth
 //! of a small member, and neither needs its filter decoded more than once, the listing not at all.
 //!
 //! One test function, so nothing else allocates while one is measured.
@@ -50,7 +50,7 @@ fn most_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
 }
 
 #[test]
-fn a_long_filter_is_not_decoded_to_list_a_webhook_and_once_to_remove_it() {
+fn a_long_filter_is_decoded_to_remove_a_webhook_and_not_to_list_or_count_it() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let engine = Arc::new(Engine::open(&dir.path().join("kimmy.redb")).unwrap());
@@ -98,11 +98,27 @@ fn a_long_filter_is_not_decoded_to_list_a_webhook_and_once_to_remove_it() {
     assert!(listing.len() > 200_000, "the filter is in it");
     drop(listing);
 
+    let (semantic, of_count) =
+        most_of(|| kimmy_api::semantic::precheck_semantic_cap(&state, "shop", "orders"));
+    semantic.unwrap();
+    let (counts, of_scrape) = most_of(|| kimmy_api::dispatch::subscription_counts(&state).unwrap());
+    assert_eq!((counts.active, counts.unreadable), (1, 0));
+
+    let (wrong, of_wrong) =
+        most_of(|| kimmy_api::webhooks::remove(&state, &root, "shop", "other", id));
+    assert!(wrong.is_err());
+
     let (removed, of_removal) =
         most_of(|| kimmy_api::webhooks::remove(&state, &root, "shop", "orders", id).unwrap());
     assert_eq!(removed["removed"], true);
 
-    println!("decoded {of_one}, listing {of_listing}, removal {of_removal}");
+    println!(
+        "decoded {of_one}, listing {of_listing}, removal {of_removal}, wrong-coll {of_wrong}, \
+         semantic count {of_count}, scrape {of_scrape}"
+    );
+    assert!(of_count < of_one / 8, "semantic count {of_count} of {of_one}");
+    assert!(of_scrape < of_one / 8, "scrape {of_scrape} of {of_one}");
+    assert!(of_wrong < of_one / 8, "wrong-collection removal {of_wrong} of {of_one}");
     assert!(of_listing < of_one / 2, "listing {of_listing} of {of_one}");
     assert!(of_removal < of_one * 3 / 2, "removal {of_removal} of {of_one}");
 }

@@ -42,8 +42,9 @@ together. Registering or updating one whose filter finds no room there is refuse
 written then. Filters that take less than 16 KiB are not counted. A member that has more registered filters than
 it has room for, from an earlier release or from a larger member of the cluster, keeps those that fit and reads each
 of the others when its events are due, so deliveries to those are slower and no event is skipped.
-Changes to a very large webhook, and listings of it, are made one after the other on a small member: one that waits
-longer than a request may take (`server.request_timeout_secs`) is answered `503 timeout` and can be sent again.
+Changes to a very large webhook, listings of it, and registrations or changes that send a large filter beside it wait
+for one another on a small member: one that waits longer than a request may take (`server.request_timeout_secs`) is
+answered `503 timeout` and can be sent again.
 
 An existing subscription's `url`, `operations`, `filter`, `semantic`,
 `maxAttempts`, or `deadLetterCollection` can be updated in place without

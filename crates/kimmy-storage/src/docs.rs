@@ -40,6 +40,17 @@ pub(crate) enum ExpiryDelete {
     CollectionGone,
 }
 
+/// Outcome of [`Engine::delete_undecodable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndecodableDelete {
+    /// Tombstoned an undecodable live record.
+    Removed,
+    /// No standing collection or live record existed under `id`.
+    NotFound,
+    /// A live record existed and decoded cleanly; nothing was written.
+    Decodable,
+}
+
 /// What the one delete body answers: the version the delete produced, a quiet decline, or a
 /// collection that does not stand (asked for only by the expiry pass).
 enum Deleted {
@@ -742,6 +753,34 @@ impl Engine {
             let (_, value) = entry?;
             let Some(body) = codec::doc_record_live_body(value.value())? else { continue };
             if !f(body)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Engine::for_each_body`] that stops for no record: `f` is given the key of every live
+    /// record with its body, and `None` for one whose record cannot be read.
+    pub fn for_each_body_or_unreadable<F>(
+        &self,
+        coll: &CollectionMeta,
+        scope: WalkScope,
+        mut f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], Option<&[u8]>) -> Result<bool>,
+    {
+        let txn = self.db().begin_read()?;
+        let docs = open_walk_table(&txn, tables::DOCS, self.walk(scope))?;
+        for entry in docs.range(doc_range_after(coll.id, None))? {
+            let (key, value) = entry?;
+            let body = match codec::doc_record_live_body(value.value()) {
+                Ok(None) => continue,
+                Ok(Some(body)) => Some(body),
+                // not a row: a record this walk has read, reported as unreadable.
+                Err(_) => None,
+            };
+            if !f(key.value().1, body)? {
                 break;
             }
         }
@@ -1977,6 +2016,85 @@ impl Engine {
     /// insert look brand new and silently undo the delete.
     pub fn delete(&self, coll: &CollectionMeta, id: &DocId) -> Result<bool> {
         Ok(self.delete_if_state(coll, id, None, None)?.is_some())
+    }
+
+    /// Delete a document whose body does not decode. [`Engine::delete`] cannot: it decodes the
+    /// document to take it out of the indexes. So this is only for a collection that has none and
+    /// keeps no merge state (checked from `COLLECTIONS` inside the write transaction). The
+    /// tombstone and the oplog entry are those of any delete. A record whose storage envelope
+    /// cannot be read at all is an error, as before.
+    pub fn delete_undecodable(
+        &self,
+        coll: &CollectionMeta,
+        id: &DocId,
+    ) -> Result<UndecodableDelete> {
+        let key = doc_key(id)?;
+        let txn = self.begin_write(WriterHolder::Write)?;
+        let standing: Option<CollectionMeta> = {
+            let collections = txn.open_table(tables::COLLECTIONS)?;
+            collections
+                .get((coll.db.as_str(), coll.name.as_str()))?
+                .map(|raw| codec::from_row::<CollectionMeta>(raw.value()))
+                .transpose()?
+                .filter(|s| s.id == coll.id && s.created == coll.created)
+        };
+        let Some(standing) = standing else {
+            txn.abort()?;
+            return Ok(UndecodableDelete::NotFound);
+        };
+        if standing.merge_policy == MergePolicy::Field || !standing.indexes.is_empty() {
+            txn.abort()?;
+            return Err(StorageError::Corrupt(
+                "a document that does not decode cannot be taken out of this collection".into(),
+            ));
+        }
+        let outcome = {
+            let mut docs = txn.open_table(tables::DOCS)?;
+            let record = docs
+                .get((standing.id.0, key.as_slice()))?
+                .map(|raw| codec::decode_doc_record(raw.value()))
+                .transpose()?;
+            match record {
+                None => Ok(None),
+                Some(record) if !record.is_live() => Ok(None),
+                Some(record) if kimmy_core::document_of_body(&record.body).is_ok() => {
+                    Err(UndecodableDelete::Decodable)
+                }
+                Some(_) => {
+                    let stamp = self.next_stamp();
+                    crate::live_count::put_record(
+                        &txn,
+                        &mut docs,
+                        standing.id.0,
+                        &key,
+                        &codec::encode_doc_record(&DocRecord::tombstone_of(stamp, id)),
+                    )?;
+                    Ok(Some(OplogEntry {
+                        stamp,
+                        kind: OpKind::Delete,
+                        collection: standing.id,
+                        doc_id: Some(id.clone()),
+                        body: None,
+                        meta: None,
+                    }))
+                }
+            }
+        };
+        let entry = match outcome {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                txn.abort()?;
+                return Ok(UndecodableDelete::NotFound);
+            }
+            Err(status) => {
+                txn.abort()?;
+                return Ok(status);
+            }
+        };
+        append_oplog(&txn, &entry)?;
+        txn.commit()?;
+        self.publish(vec![entry]);
+        Ok(UndecodableDelete::Removed)
     }
 
     /// [`Engine::delete`], conditional on the document's current version,

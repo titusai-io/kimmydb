@@ -1650,8 +1650,7 @@ fn listed(state: &kimmy_api::SharedState, id: &str) -> serde_json::Value {
         "root",
         vec![kimmy_auth::Grant::superuser()],
     ));
-    let all =
-        kimmy_api::webhooks::list(state, &auth, "shop", "orders").expect("CLAIM: the listing");
+    let all = list(state, &auth, "shop", "orders").expect("CLAIM: the listing");
     all["webhooks"]
         .as_array()
         .and_then(|hooks| hooks.iter().find(|hook| hook["id"] == serde_json::json!(id)))
@@ -3013,4 +3012,18 @@ async fn patching_webhook_url_resets_max_attempts_failure_count() {
     let p_new_3 = pass_with(&state, &mut backoff).await;
     assert_eq!(p_new_3.dead_lettered, 1);
     assert_eq!(dlq_docs(&state, "shop", "orders_dlq").len(), 1);
+}
+
+/// The listing as a value, as the route answers it. One of short records waits for nothing.
+fn list(
+    state: &kimmy_api::SharedState,
+    auth: &kimmy_api::state::Auth,
+    db: &str,
+    coll: &str,
+) -> Result<serde_json::Value, kimmy_api::ApiError> {
+    use futures::FutureExt;
+    let text = kimmy_api::webhooks::listing(state, auth, db, coll)
+        .now_or_never()
+        .expect("it waited for room")?;
+    Ok(serde_json::from_slice(&text).expect("the listing is JSON"))
 }

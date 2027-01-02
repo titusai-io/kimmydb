@@ -1169,8 +1169,7 @@ fn root() -> kimmy_api::state::Auth {
 
 /// The subscription `id` as the API lists it.
 fn listed(state: &kimmy_api::SharedState, id: &str) -> Value {
-    let all = kimmy_api::webhooks::list(state, &root(), "shop", "orders")
-        .expect("CLAIM (setup read): the API lists");
+    let all = list(state, &root(), "shop", "orders").expect("CLAIM (setup read): the API lists");
     all["webhooks"]
         .as_array()
         .and_then(|hooks| hooks.iter().find(|h| h["id"] == id || h["_id"] == id))
@@ -14884,7 +14883,7 @@ fn what_was_sent(
     at: usize,
     nodes: &[(&str, NodeId)],
 ) -> String {
-    let waiting = kimmy_api::webhooks::list(state, &root(), "shop", "orders")
+    let waiting = list(state, &root(), "shop", "orders")
         .map(|all| all["webhooks"][0]["waitingOn"].to_string())
         .unwrap_or_else(|e| format!("{e:?}"));
     let nodes: Vec<String> = nodes.iter().map(|(name, node)| format!("{name} is {node}")).collect();
@@ -15761,7 +15760,7 @@ async fn the_receiver_registers_again_after_the_rewind(leg: &str, keeping: bool)
         "CLAIM ({leg}, setup read): 7 is delivered, and nothing from before the registration"
     );
     let m = rewound_in_place(m, &dir, until, leg);
-    let left = kimmy_api::webhooks::list(&m, &root(), "shop", "orders")
+    let left = list(&m, &root(), "shop", "orders")
         .map(|all| all["webhooks"].as_array().map_or(0, Vec::len))
         .expect("CLAIM (setup read): the API lists");
     assert!(
@@ -18422,4 +18421,18 @@ async fn a_drop_arriving_after_the_recreation_it_precedes_lowers_the_time_told_a
         !at_later.drop_again,
         "CLAIM ({leg}, 4): `drop_again` cleared once the time rose above what was told"
     );
+}
+
+/// The listing as a value, as the route answers it. One of short records waits for nothing.
+fn list(
+    state: &kimmy_api::SharedState,
+    auth: &kimmy_api::state::Auth,
+    db: &str,
+    coll: &str,
+) -> Result<serde_json::Value, kimmy_api::ApiError> {
+    use futures::FutureExt;
+    let text = kimmy_api::webhooks::listing(state, auth, db, coll)
+        .now_or_never()
+        .expect("it waited for room")?;
+    Ok(serde_json::from_slice(&text).expect("the listing is JSON"))
 }

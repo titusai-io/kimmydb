@@ -467,12 +467,13 @@ pub fn precheck_semantic_cap(state: &SharedState, db: &str, coll: &str) -> Resul
 /// Reserve one WebSocket semantic watch slot on `(db, coll)`, enforcing
 /// `vector.max_semantic_subscriptions` atomically under [`crate::AppState::semantic_cap_lock`]
 /// across active WebSocket semantic watches and registered semantic webhooks.
-pub fn acquire_ws_slot(
+pub async fn acquire_ws_slot(
     state: &SharedState,
     db: &str,
     coll: &str,
 ) -> Result<SemanticWatchGuard, ApiError> {
-    let _cap_guard = state.semantic_cap_lock.lock();
+    // Waited for without a thread: who holds it walks the registry.
+    let _cap_guard = state.semantic_cap_lock.lock().await;
     let cap = state.max_semantic_subscriptions();
     let webhooks = crate::webhooks::count_semantic_webhooks(state, db, coll)?;
     let key = (db.to_string(), coll.to_string());

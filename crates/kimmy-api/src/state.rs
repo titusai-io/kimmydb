@@ -199,7 +199,7 @@ pub struct AppState {
     /// Serializes semantic subscription cap checks with their corresponding commit/slot acquisition
     /// across `POST /webhooks`, `PATCH /webhooks/{id}`, and WebSocket semantic `watch` handshakes.
     /// Never held across `.await`.
-    pub(crate) semantic_cap_lock: parking_lot::Mutex<()>,
+    pub(crate) semantic_cap_lock: tokio::sync::Mutex<()>,
     /// Bounds concurrent blocking storage scans (`find`, `count`) so bursts of
     /// multi-client scan requests queue asynchronously instead of spawning
     /// unbounded `block_in_place` threads (ADR-293). Point lookups (`IdLookup`),

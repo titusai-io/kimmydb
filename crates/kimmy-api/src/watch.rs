@@ -232,7 +232,7 @@ pub async fn watch_collection(
                 "collection {coll:?} has no vector shadow collection"
             )));
         };
-        let guard = crate::semantic::acquire_ws_slot(&state, &db, &coll)?;
+        let guard = crate::semantic::acquire_ws_slot(&state, &db, &coll).await?;
         let opened_config_stamp = fresh_meta.vector_changed;
         let scope = WatchScope::CollectionWithVectors {
             collection: fresh_meta.id,
@@ -1693,20 +1693,24 @@ mod tests {
             "get_collection",
             "insert",
             "replace",
+            "with_body",
             "write_batch",
         ];
         // Ahead of the flushed state, these refuse a token or have a receiver read again.
         const AHEAD_IS_SAFE: &[&str] = &["oplog_collected", "state_held"];
         // What a scrape counts, of the state as it stands.
-        const FIGURES: &[&str] = &["for_each_doc_or_undecodable"];
+        const FIGURES: &[&str] = &["for_each_body_or_unreadable"];
         // Requests about subscriptions, which ask of the state as it stands, as any request does. A registration reads the
         // collection, its removal time and the version vector for the seed that it writes, and its commit takes whatever
         // they told of to the disk with it. A change and a listing ask how long a stored registration is, for how much room
-        // reading it needs (`stored_len`, `for_each_body`), and a listing and a removal read of it no more than they answer
-        // from or check (`for_each_body`, `with_body`).
+        // reading it needs (`stored_len`, `for_each_body`, `for_each_body_or_unreadable`), and a listing, a removal and the
+        // counts read of it no more than they answer from or check (`for_each_body`, `with_body`). A record that does not
+        // decode is removed by a write that reads it again under the writer (`delete_undecodable`).
         const REQUESTS: &[&str] = &[
             "create_collection",
+            "delete_undecodable",
             "for_each_body",
+            "for_each_body_or_unreadable",
             "removal_time",
             "stored_len",
             "version_vector",

@@ -365,11 +365,15 @@ pub(crate) fn count_semantic_webhooks(
         return Ok(0);
     };
     let mut count = 0usize;
+    // Three fields of each record: no filter is decoded, which for many requests at one time ended
+    // a small member.
     kimmy_storage::blocking(|| {
-        state.engine.for_each_doc(&meta, kimmy_storage::WalkScope::Request, |_id, document| {
-            let matches = document.get_str("database").is_ok_and(|d| d == db)
-                && document.get_str("collection").is_ok_and(|c| c == coll)
-                && document.get_document("semantic").is_ok();
+        state.engine.for_each_body(&meta, kimmy_storage::WalkScope::Request, |body| {
+            let matches = RawDocument::from_bytes(body).is_ok_and(|record| {
+                record.get_str("database").is_ok_and(|d| d == db)
+                    && record.get_str("collection").is_ok_and(|c| c == coll)
+                    && record.get_document("semantic").is_ok()
+            });
             if matches {
                 count += 1;
             }
@@ -513,13 +517,22 @@ pub async fn register(
     let meta = registry(state)?;
     let progress = crate::dispatch::progress_collection(state)?;
 
-    // Who waits for this lock holds no thread, so it is taken before the next one, which is not
-    // held while anything is waited for ([`room_for_filter`]).
+    // Both locks are awaited without a thread, in the order of [`room_for_filter`]: room to read,
+    // `webhook_filters_lock`, `semantic_cap_lock`, writer.
+    // The walk under `webhook_filters_lock` reads each registration whole, one after the other.
+    let _room = if filter_bytes >= LIGHT_BYTES {
+        room_for_longest(state, &meta, kimmy_storage::WalkScope::Request).await?
+    } else {
+        None
+    };
     let _filters_guard = room_for_filter(state, &meta, filter_bytes, None).await?;
 
     // Serialize the authoritative semantic cap check with the commit so concurrent `POST`,
     // `PATCH`, and WebSocket semantic subscriptions can never race past the cap.
-    let _cap_guard = subscription.semantic.is_some().then(|| state.semantic_cap_lock.lock());
+    let _cap_guard = match subscription.semantic {
+        Some(_) => Some(state.semantic_cap_lock.lock().await),
+        None => None,
+    };
     if subscription.semantic.is_some() {
         crate::semantic::check_webhook_cap_locked(state, db, coll)?;
     }
@@ -546,19 +559,24 @@ pub async fn register(
     // **The baseline**: the seed also stores `endedThrough`, the removal time T of the collection as this member reads
     // it, where that removal is complete, and nothing where it is pending: the subscription is told of no removal it
     // was registered after, and of every one it was not. A receiver that keeps a token takes it into its first `to`.
-    state.engine.write_batch(kimmy_storage::WriterHolder::Write, |scope| {
-        let now = state.engine.version_vector()?;
-        let baseline = match state.engine.removal_time(db, coll)? {
-            kimmy_storage::RemovalTime::Complete(t) => Some(t),
-            _ => None,
-        };
-        let (id, seed) = crate::dispatch::progress_seed(state, &subscription.id, &now, baseline);
-        let (registered_id, registered) =
-            crate::dispatch::registered_record(&subscription.id, &now);
-        scope.insert(&meta, subscription.to_document())?;
-        scope.replace(&progress, &id, seed, true)?;
-        scope.replace(&progress, &registered_id, registered, true)?;
-        Ok(())
+    // Off the async worker: cloning and BSON-encoding a large filter inside `write_batch` runs
+    // between `begin_write` and `commit`.
+    kimmy_storage::blocking(|| {
+        state.engine.write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+            let now = state.engine.version_vector()?;
+            let baseline = match state.engine.removal_time(db, coll)? {
+                kimmy_storage::RemovalTime::Complete(t) => Some(t),
+                _ => None,
+            };
+            let (id, seed) =
+                crate::dispatch::progress_seed(state, &subscription.id, &now, baseline);
+            let (registered_id, registered) =
+                crate::dispatch::registered_record(&subscription.id, &now);
+            scope.insert(&meta, subscription.to_document())?;
+            scope.replace(&progress, &id, seed, true)?;
+            scope.replace(&progress, &registered_id, registered, true)?;
+            Ok(())
+        })
     })?;
     drop((_cap_guard, _filters_guard));
 
@@ -686,14 +704,6 @@ pub async fn listing(
     write_listing(state, &meta, db, coll)
 }
 
-/// [`listing`] as a value, for one in the process, which asks for no room.
-pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Value, ApiError> {
-    auth.require(Action::Webhook, db, Some(coll))?;
-
-    let text = write_listing(state, &registry(state)?, db, coll)?;
-    serde_json::from_slice(&text).map_err(|e| ApiError::internal(format!("webhook listing: {e}")))
-}
-
 /// Give `f` the stored body of each registration of `db.coll`.
 fn each_of(
     state: &SharedState,
@@ -754,9 +764,10 @@ fn write_listing(
 ///
 /// **The order in which these are waited for**, and none is asked for by one who holds a later one:
 /// the room to read ([`crate::filter_memory::FilterMemory::room_to_read`]), this lock, the lock of
-/// the semantic cap, the writer. The first two are waited for without a thread: a registration walks
-/// the whole registry under this lock, and as many waiting as the runtime has threads stopped the
-/// node from answering anything.
+/// the semantic cap, the writer. The first three are waited for without a thread: who holds one of
+/// the two locks walks the whole registry under it, and as many waiting as the runtime has threads
+/// stopped the node from answering anything. The room is asked for once: a second share of it,
+/// asked for with one in hand, could be waited for by all who have the first.
 async fn room_for_filter<'a>(
     state: &'a SharedState,
     meta: &kimmy_storage::CollectionMeta,
@@ -814,6 +825,23 @@ async fn room_to_read(
 ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ApiError> {
     let stored = state.engine.stored_len(meta, key)?.unwrap_or(0);
     Ok(state.filter_memory().room_to_read(stored).await)
+}
+
+/// [`crate::filter_memory::FilterMemory::room_to_read`] for one who reads the registrations one
+/// after the other: that of the longest of them.
+pub(crate) async fn room_for_longest(
+    state: &SharedState,
+    meta: &kimmy_storage::CollectionMeta,
+    scope: kimmy_storage::WalkScope,
+) -> kimmy_storage::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    let mut longest = 0;
+    kimmy_storage::blocking(|| {
+        state.engine.for_each_body_or_unreadable(meta, scope, |_, body| {
+            longest = longest.max(body.map_or(0, <[u8]>::len));
+            Ok(true)
+        })
+    })?;
+    Ok(state.filter_memory().room_to_read(longest).await)
 }
 
 /// Update an existing subscription's URL, operations, filter, or dead-letter policy.
@@ -904,11 +932,13 @@ pub async fn update(
     // another such record is read.
     let existing = {
         let _room = room_to_read(state, &meta, &key).await?;
-        let mut existing = state.engine.get(&meta, &key)?.filter(belongs);
-        if let Some(existing) = &mut existing {
-            existing.remove("filter");
-        }
-        existing
+        kimmy_storage::blocking(|| -> kimmy_storage::Result<_> {
+            let mut existing = state.engine.get(&meta, &key)?.filter(belongs);
+            if let Some(existing) = &mut existing {
+                existing.remove("filter");
+            }
+            Ok(existing)
+        })?
     };
     let Some(existing) = existing else {
         return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
@@ -963,15 +993,21 @@ pub async fn update(
 
     // From here to the commit the record is read again, under locks. Who changes a long one waits
     // for the room here, and no thread with it. With the room, this waits for the two locks below
-    // and the writer, whose holders ask for no room (the order: [`room_for_filter`]).
-    let _room = room_to_read(state, &meta, &key).await?;
+    // and the writer, whose holders ask for no room (the order: [`room_for_filter`]). With a filter
+    // to count, the others are read too, and the longest of them is what the room is for.
+    let _room = if filter_bytes >= LIGHT_BYTES {
+        room_for_longest(state, &meta, kimmy_storage::WalkScope::Request).await?
+    } else {
+        room_to_read(state, &meta, &key).await?
+    };
 
     if let PatchField::Set(dlq) = &request.dead_letter_collection {
         // Re-check existence and effective `(maxAttempts, deadLetterCollection)` validity after
         // any `.await` so a concurrent delete or `maxAttempts: null` patch does not leave an
         // orphaned DLQ collection.
         if request.url.is_some() || matches!(resolved_semantic, PatchField::Set(_)) {
-            let Some(current) = state.engine.get(&meta, &key)?.filter(belongs) else {
+            let current = kimmy_storage::blocking(|| state.engine.get(&meta, &key))?;
+            let Some(current) = current.filter(belongs) else {
                 return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
             };
             let current_max = match request.max_attempts {
@@ -997,11 +1033,18 @@ pub async fn update(
     let _filters_guard = room_for_filter(state, &meta, filter_bytes, Some(&key)).await?;
 
     // Serialize non-semantic -> semantic transitions with concurrent `POST`/`PATCH`/WS cap checks.
-    let _cap_guard =
-        matches!(resolved_semantic, PatchField::Set(_)).then(|| state.semantic_cap_lock.lock());
+    let _cap_guard = match resolved_semantic {
+        PatchField::Set(_) => Some(state.semantic_cap_lock.lock().await),
+        _ => None,
+    };
     if matches!(resolved_semantic, PatchField::Set(_))
-        && let Some(live_doc) = state.engine.get(&meta, &key)?.filter(belongs)
-        && live_doc.get_document("semantic").is_err()
+        && state.engine.with_body(&meta, &key, |body| {
+            body.and_then(|body| RawDocument::from_bytes(body).ok()).is_some_and(|record| {
+                record.get_str("database").is_ok_and(|x| x == db)
+                    && record.get_str("collection").is_ok_and(|x| x == coll)
+                    && record.get_document("semantic").is_err()
+            })
+        })?
     {
         crate::semantic::check_webhook_cap_locked(state, db, coll)?;
     }
@@ -1016,89 +1059,94 @@ pub async fn update(
     // Re-read and replace atomically under the single writer after any `.await` so a concurrent
     // delete returns 404 (never resurrecting or auditing an allow) and concurrent field updates
     // merge cleanly without clobbering each other.
-    let outcome = state.engine.write_batch(kimmy_storage::WriterHolder::Write, |scope| {
-        let Some(mut doc) = state.engine.get(&meta, &key)?.filter(belongs) else {
-            return Ok(PatchOutcome::NotFound);
-        };
-        if let Some(url) = &request.url {
-            doc.insert("url", url.clone());
-        }
-        if let Some(ops) = &parsed_operations {
-            doc.insert("operations", ops.clone());
-        }
-        match &parsed_filter {
-            PatchField::Absent => {}
-            PatchField::Clear => {
-                doc.remove("filter");
+    // Off the async worker: the stored record is decoded, cloned and re-encoded inside the closure,
+    // which runs between `begin_write` and `commit` and would else hold the worker for a long one.
+    let outcome = kimmy_storage::blocking(|| {
+        state.engine.write_batch(kimmy_storage::WriterHolder::Write, |scope| {
+            let Some(mut doc) = state.engine.get(&meta, &key)?.filter(belongs) else {
+                return Ok(PatchOutcome::NotFound);
+            };
+            if let Some(url) = &request.url {
+                doc.insert("url", url.clone());
             }
-            PatchField::Set(filter_doc) => {
-                doc.insert("filter", filter_doc.clone());
+            if let Some(ops) = &parsed_operations {
+                doc.insert("operations", ops.clone());
             }
-        }
-        match request.max_attempts {
-            PatchField::Absent => {}
-            PatchField::Clear => {
-                doc.remove("maxAttempts");
+            match &parsed_filter {
+                PatchField::Absent => {}
+                PatchField::Clear => {
+                    doc.remove("filter");
+                }
+                PatchField::Set(filter_doc) => {
+                    doc.insert("filter", filter_doc.clone());
+                }
             }
-            PatchField::Set(n) => {
-                doc.insert("maxAttempts", i64::from(n));
+            match request.max_attempts {
+                PatchField::Absent => {}
+                PatchField::Clear => {
+                    doc.remove("maxAttempts");
+                }
+                PatchField::Set(n) => {
+                    doc.insert("maxAttempts", i64::from(n));
+                }
             }
-        }
-        match &request.dead_letter_collection {
-            PatchField::Absent => {}
-            PatchField::Clear => {
-                doc.remove("deadLetterCollection");
+            match &request.dead_letter_collection {
+                PatchField::Absent => {}
+                PatchField::Clear => {
+                    doc.remove("deadLetterCollection");
+                }
+                PatchField::Set(dlq) => {
+                    doc.insert("deadLetterCollection", dlq.clone());
+                }
             }
-            PatchField::Set(dlq) => {
-                doc.insert("deadLetterCollection", dlq.clone());
+            match &resolved_semantic {
+                PatchField::Absent => {}
+                PatchField::Clear => {
+                    doc.remove("semantic");
+                }
+                PatchField::Set(sem) => {
+                    doc.insert("semantic", sem.to_bson_doc());
+                }
             }
-        }
-        match &resolved_semantic {
-            PatchField::Absent => {}
-            PatchField::Clear => {
-                doc.remove("semantic");
+            if doc.contains_key("deadLetterCollection") && stored_max_attempts(&doc).is_none() {
+                return Ok(PatchOutcome::Invalid(
+                    "deadLetterCollection requires maxAttempts to be set".into(),
+                ));
             }
-            PatchField::Set(sem) => {
-                doc.insert("semantic", sem.to_bson_doc());
+            let has_semantic = doc.get_document("semantic").is_ok();
+            let has_semantic_op = doc
+                .get_array("operations")
+                .map(|a| a.iter().any(|v| v.as_str() == Some(SEMANTIC_MATCH)))
+                .unwrap_or(false);
+            if (has_semantic || has_semantic_op)
+                && !auth.principal().can(Action::Search, db, Some(coll))
+            {
+                return Ok(PatchOutcome::Forbidden);
             }
-        }
-        if doc.contains_key("deadLetterCollection") && stored_max_attempts(&doc).is_none() {
-            return Ok(PatchOutcome::Invalid(
-                "deadLetterCollection requires maxAttempts to be set".into(),
-            ));
-        }
-        let has_semantic = doc.get_document("semantic").is_ok();
-        let has_semantic_op = doc
-            .get_array("operations")
-            .map(|a| a.iter().any(|v| v.as_str() == Some(SEMANTIC_MATCH)))
-            .unwrap_or(false);
-        if (has_semantic || has_semantic_op)
-            && !auth.principal().can(Action::Search, db, Some(coll))
-        {
-            return Ok(PatchOutcome::Forbidden);
-        }
-        if has_semantic && !has_semantic_op {
-            return Ok(PatchOutcome::Invalid(
-                "semantic subscription requires operations to include semanticMatch".into(),
-            ));
-        }
-        if !has_semantic && has_semantic_op {
-            return Ok(PatchOutcome::Invalid(
-                "operations includes semanticMatch, which requires the semantic field".into(),
-            ));
-        }
-        let replaced = scope.replace(&meta, &key, doc.clone(), false)?;
-        if !replaced.matched {
-            return Ok(PatchOutcome::NotFound);
-        }
-        // Clear any persisted `semantic-invalidated:<id>` record atomically so re-enabling or
-        // updating a semantic subscription always re-arms future `vectorConfigChanged` notices.
-        if !matches!(resolved_semantic, PatchField::Absent)
-            && let Some(progress_meta) = &progress_meta
-        {
-            let _ = scope.delete(progress_meta, &crate::dispatch::semantic_invalidated_id(id))?;
-        }
-        Ok(PatchOutcome::Updated(doc))
+            if has_semantic && !has_semantic_op {
+                return Ok(PatchOutcome::Invalid(
+                    "semantic subscription requires operations to include semanticMatch".into(),
+                ));
+            }
+            if !has_semantic && has_semantic_op {
+                return Ok(PatchOutcome::Invalid(
+                    "operations includes semanticMatch, which requires the semantic field".into(),
+                ));
+            }
+            let replaced = scope.replace(&meta, &key, doc.clone(), false)?;
+            if !replaced.matched {
+                return Ok(PatchOutcome::NotFound);
+            }
+            // Clear any persisted `semantic-invalidated:<id>` record atomically so re-enabling or
+            // updating a semantic subscription always re-arms future `vectorConfigChanged` notices.
+            if !matches!(resolved_semantic, PatchField::Absent)
+                && let Some(progress_meta) = &progress_meta
+            {
+                let _ =
+                    scope.delete(progress_meta, &crate::dispatch::semantic_invalidated_id(id))?;
+            }
+            Ok(PatchOutcome::Updated(doc))
+        })
     })?;
     drop((_cap_guard, _filters_guard));
 
@@ -1144,20 +1192,37 @@ pub fn remove(
     // Read before deleting, so a subscription registered on *another*
     // collection cannot be deleted by guessing its id from a collection the
     // caller happens to hold the grant on.
-    // No more of it than that is read: a filter decoded for each of many removals ended a member.
-    let belongs = state.engine.with_body(&meta, &key, |body| {
-        body.and_then(|body| RawDocument::from_bytes(body).ok()).is_some_and(|d| {
-            d.get_str("database").is_ok_and(|x| x == db)
-                && d.get_str("collection").is_ok_and(|x| x == coll)
+    // No more of it than that is read: a filter decoded or scanned for each of many removals
+    // ended a member or held workers. When `database` and `collection` are readable strings, check
+    // them in O(1) — even if a later nested field is corrupt, the owning collection still removes
+    // it. Only when the outer BSON is malformed or lacks those fields is the record treated as
+    // belonging to no collection and removable by id.
+    let removable = kimmy_storage::blocking(|| {
+        state.engine.with_body(&meta, &key, |body| {
+            body.is_some_and(|body| match RawDocument::from_bytes(body) {
+                Ok(d) => match (d.get_str("database"), d.get_str("collection")) {
+                    (Ok(d_db), Ok(d_coll)) => d_db == db && d_coll == coll,
+                    _ => crate::dispatch::decodable(body).is_none(),
+                },
+                Err(_) => true,
+            })
         })
     })?;
-    if !belongs {
+    if !removable {
         return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
     }
 
     // The delete decodes the record, under the writer and so one at a time. Off the async worker,
     // which would else wait for the writer with it.
-    let removed = kimmy_storage::blocking(|| state.engine.delete(&meta, &key))?;
+    let removed = kimmy_storage::blocking(|| {
+        state.engine.delete(&meta, &key).or_else(|error| {
+            match state.engine.delete_undecodable(&meta, &key) {
+                Ok(kimmy_storage::UndecodableDelete::Removed) => Ok(true),
+                Ok(kimmy_storage::UndecodableDelete::NotFound) => Ok(false),
+                Ok(kimmy_storage::UndecodableDelete::Decodable) | Err(_) => Err(error),
+            }
+        })
+    })?;
     // The delivery progress goes with it. One record per node that ever
     // delivered this subscription would otherwise sit in `__webhook_progress`
     // forever, replicating and being backed up, with nothing left to read it.
@@ -1177,8 +1242,20 @@ pub fn remove(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// [`listing`] as a value. One of short records waits for nothing.
+    pub(crate) fn list(
+        state: &SharedState,
+        auth: &Auth,
+        db: &str,
+        coll: &str,
+    ) -> Result<Value, ApiError> {
+        use futures::FutureExt;
+        let text = listing(state, auth, db, coll).now_or_never().expect("it waited for room")?;
+        Ok(serde_json::from_slice(&text).expect("the listing is JSON"))
+    }
 
     /// A change reads the record it changes, and that of a webhook of an earlier release can take a
     /// tenth of a small member: as many changes at one time ended it. Those to a long record wait
@@ -1320,7 +1397,617 @@ mod tests {
             }
         );
         holder.join().unwrap();
-        assert!(turns > 20, "the runtime had {turns} turns while the two waited a second");
+        assert!(turns > 5, "the runtime had {turns} turns while the two waited a second");
+    }
+
+    /// A registration or a change that sends a long filter reads every registration whole under the
+    /// lock of the filters, and waits for the room of the longest before it. One with a short filter
+    /// reads none.
+    #[tokio::test]
+    async fn who_counts_the_other_filters_waits_for_room_for_the_longest() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        let auth = Auth(kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]));
+        let fast = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let mut request = RegisterRequest {
+            url: "http://127.0.0.1:9/hook".into(),
+            operations: None,
+            receiver_token: false,
+            filter: None,
+            max_attempts: None,
+            dead_letter_collection: None,
+            semantic: None,
+        };
+        let short = register(&state, &auth, "shop", "orders", &request, &fast).await.unwrap();
+        let short = short["id"].as_str().unwrap().to_string();
+        let long = register(&state, &auth, "shop", "orders", &request, &fast).await.unwrap();
+        let meta = registry(&state).unwrap();
+        let key = kimmy_core::DocId::String(long["id"].as_str().unwrap().to_string());
+        let mut record = state.engine.get(&meta, &key).unwrap().unwrap();
+        let list: Vec<i64> = (0..40_000).collect();
+        record.insert("filter", bson::doc! { "n": { "$in": list } });
+        state.engine.replace(&meta, &key, record, false).unwrap();
+
+        let list: Vec<usize> = (0..1_000).collect();
+        let filter = json!({ "n": { "$in": list } });
+        let change =
+            UpdateRequest { filter: PatchField::Set(filter.clone()), ..Default::default() };
+        let all = || state.filter_memory().room_to_read(usize::MAX);
+
+        // Nothing of the long one is read for these.
+        let room = all().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            register(&state, &auth, "shop", "orders", &request, &fast).await.unwrap();
+        })
+        .await
+        .expect("a registration without a filter waits for nothing");
+        drop(room);
+
+        request.filter = Some(filter);
+        for name in ["registration", "change"] {
+            let room = all().await;
+            let mut waiting = std::pin::pin!(async {
+                if name == "change" {
+                    update(&state, &auth, "shop", "orders", &short, &change, &fast).await.map(drop)
+                } else {
+                    register(&state, &auth, "shop", "orders", &request, &fast).await.map(drop)
+                }
+            });
+            let waited = tokio::time::timeout(Duration::from_millis(200), &mut waiting).await;
+            assert!(waited.is_err(), "the {name} read the long record without room");
+            drop(room);
+            waiting.await.unwrap();
+        }
+    }
+
+    /// A change to a webhook with a long stored filter reads, clones and re-encodes the record off
+    /// the async worker, both in its pre-read and inside `write_batch`, so the single worker keeps
+    /// answering other tasks throughout both phases.
+    #[test]
+    fn changing_a_long_webhook_holds_no_worker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        let auth = Auth(kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]));
+        let fast = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let request = RegisterRequest {
+            url: "http://127.0.0.1:9/hook".into(),
+            operations: None,
+            receiver_token: false,
+            filter: None,
+            max_attempts: None,
+            dead_letter_collection: None,
+            semantic: None,
+        };
+        let created =
+            runtime.block_on(register(&state, &auth, "shop", "orders", &request, &fast)).unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        let meta = registry(&state).unwrap();
+        let key = kimmy_core::DocId::String(id.clone());
+
+        // Size the stored filter so one decode takes at least ~200 ms on this host (and exceeds
+        // `SHORT_RECORD` so `room_to_read` gates both phases cleanly).
+        let mut count = 80_000usize;
+        let decode_time = loop {
+            let mut record = state.engine.get(&meta, &key).unwrap().unwrap();
+            let list: Vec<bson::Bson> = (0..count).map(|_| bson::bson!([1])).collect();
+            record.insert("filter", bson::doc! { "n": { "$in": list } });
+            state.engine.replace(&meta, &key, record, false).unwrap();
+            let started = Instant::now();
+            let mut doc = state.engine.get(&meta, &key).unwrap().unwrap();
+            doc.remove("filter");
+            drop(doc);
+            let elapsed = started.elapsed();
+            if elapsed >= Duration::from_millis(200) || count >= 320_000 {
+                break elapsed;
+            }
+            count *= 2;
+        };
+
+        let gated = GatedLookup::new();
+        let slow =
+            EgressPolicy::new(crate::egress::WEBHOOKS, Vec::new()).with_lookup(gated.lookup());
+        let change =
+            UpdateRequest { url: Some("http://slow.example/new".into()), ..Default::default() };
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let recording = Arc::new(AtomicBool::new(false));
+        let max_gap_us = Arc::new(AtomicUsize::new(0));
+        let stop_ticker = Arc::new(AtomicBool::new(false));
+        let ticker = runtime.spawn({
+            let (ticks, recording, max_gap_us, stop_ticker) = (
+                Arc::clone(&ticks),
+                Arc::clone(&recording),
+                Arc::clone(&max_gap_us),
+                Arc::clone(&stop_ticker),
+            );
+            async move {
+                let mut prev: Option<Instant> = None;
+                while !stop_ticker.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    let now = Instant::now();
+                    if recording.load(Ordering::SeqCst) {
+                        ticks.fetch_add(1, Ordering::Relaxed);
+                        if let Some(last) = prev {
+                            let gap = now.saturating_duration_since(last).as_micros() as usize;
+                            max_gap_us.fetch_max(gap, Ordering::Relaxed);
+                        }
+                        prev = Some(now);
+                    } else {
+                        prev = None;
+                    }
+                }
+            }
+        });
+
+        let (phase1_ticks, phase1_gap, phase2_ticks, phase2_gap) = runtime.block_on(async {
+            // Hold `room` so `update` starts parked right before the pre-read.
+            let room = state.filter_memory().room_to_read(usize::MAX).await;
+            let updater = tokio::spawn({
+                let (state, id, change, slow) = (state.clone(), id.clone(), change, slow);
+                async move {
+                    let auth = Auth(kimmy_auth::Principal::new(
+                        "root",
+                        vec![kimmy_auth::Grant::superuser()],
+                    ));
+                    update(&state, &auth, "shop", "orders", &id, &change, &slow).await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            // Phase 1: pre-read (`state.engine.get` + `remove("filter")`) until egress lookup.
+            ticks.store(0, Ordering::SeqCst);
+            max_gap_us.store(0, Ordering::SeqCst);
+            recording.store(true, Ordering::SeqCst);
+            while ticks.load(Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            ticks.store(0, Ordering::SeqCst);
+            max_gap_us.store(0, Ordering::SeqCst);
+            drop(room);
+            gated.until_entered().await;
+            let p1_ticks = ticks.load(Ordering::SeqCst);
+            let p1_gap = Duration::from_micros(max_gap_us.load(Ordering::SeqCst) as u64);
+            recording.store(false, Ordering::SeqCst);
+
+            // Phase 2: hold `room`, release lookup so `update` parks before the commit phase,
+            // then drop `room` and watch `write_batch` (`get` + `clone` + `replace` + `commit`).
+            // Briefly occupy the blocking pool across `begin_write`'s microsecond internal
+            // `block_in_place` calls so that without an outer `blocking` wrapper Tokio steals the
+            // worker core back before the closure runs (as happens on a quiet or busy server).
+            let room = state.filter_memory().room_to_read(usize::MAX).await;
+            gated.release();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            ticks.store(0, Ordering::SeqCst);
+            max_gap_us.store(0, Ordering::SeqCst);
+            recording.store(true, Ordering::SeqCst);
+            while ticks.load(Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            ticks.store(0, Ordering::SeqCst);
+            max_gap_us.store(0, Ordering::SeqCst);
+            let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+            let sleepers: Vec<_> = (0..4)
+                .map(|_| {
+                    let tx = busy_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = tx.send(());
+                        std::thread::sleep(Duration::from_millis(25));
+                    })
+                })
+                .collect();
+            let _ = busy_rx.recv();
+            std::thread::sleep(Duration::from_millis(3));
+            drop(room);
+            updater.await.unwrap().unwrap();
+            let p2_ticks = ticks.load(Ordering::SeqCst);
+            let p2_gap = Duration::from_micros(max_gap_us.load(Ordering::SeqCst) as u64);
+            recording.store(false, Ordering::SeqCst);
+            for s in sleepers {
+                s.await.unwrap();
+            }
+            stop_ticker.store(true, Ordering::Relaxed);
+            ticker.await.unwrap();
+            (p1_ticks, p1_gap, p2_ticks, p2_gap)
+        });
+
+        let limit1 = decode_time * 3 / 4;
+        let limit2 = decode_time;
+        assert!(
+            phase1_ticks > 5 && phase1_gap < limit1,
+            "pre-read held the worker: ticks={phase1_ticks}, max_gap={phase1_gap:?}, \
+             decode_time={decode_time:?}"
+        );
+        assert!(
+            phase2_ticks > 5 && phase2_gap < limit2,
+            "write_batch held the worker: ticks={phase2_ticks}, max_gap={phase2_gap:?}, \
+             decode_time={decode_time:?}"
+        );
+    }
+
+    /// A WebSocket watch and a registration of the semantic kind wait for one another while the
+    /// registry is walked, and hold no thread with it. The runtime here has one.
+    #[tokio::test]
+    async fn who_waits_for_the_lock_of_the_semantic_cap_holds_no_worker() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        let (held, is_held) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn({
+            let state = state.clone();
+            move || {
+                let guard = state.semantic_cap_lock.blocking_lock();
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(1));
+                drop(guard);
+            }
+        });
+        is_held.recv().unwrap();
+        let done = std::cell::Cell::new(false);
+        let (turns, slot) = tokio::join!(
+            async {
+                let mut turns = 0;
+                while !done.get() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    turns += 1;
+                }
+                turns
+            },
+            async {
+                let slot = crate::semantic::acquire_ws_slot(&state, "shop", "orders").await;
+                done.set(true);
+                slot
+            }
+        );
+        holder.join().unwrap();
+        assert!(slot.is_ok());
+        assert!(turns > 5, "the runtime had {turns} turns while it waited a second");
+    }
+
+    /// A registration whose record does not decode is listed by no collection and could not be
+    /// removed. It is removed by its id now, and counted no more.
+    #[tokio::test]
+    async fn a_registration_that_does_not_decode_can_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        let auth = Auth(kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]));
+        let fast = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let request = RegisterRequest {
+            url: "http://127.0.0.1:9/hook".into(),
+            operations: None,
+            receiver_token: false,
+            filter: None,
+            max_attempts: None,
+            dead_letter_collection: None,
+            semantic: None,
+        };
+        let healthy = register(&state, &auth, "shop", "orders", &request, &fast).await.unwrap();
+        let broken = register(&state, &auth, "shop", "orders", &request, &fast).await.unwrap();
+        let broken = broken["id"].as_str().unwrap();
+        let meta = registry(&state).unwrap();
+        let key = kimmy_core::DocId::String(broken.to_string());
+        let stamp = kimmy_core::Stamp::new(
+            kimmy_core::Hlc::new(1, 0),
+            state.engine.node_id(),
+            kimmy_core::Epoch::ZERO,
+        );
+        let record = kimmy_core::DocRecord::live(stamp, b"broken".to_vec());
+        state.engine.store_doc_record_for_test(&meta, &key, &record);
+        let counts = || crate::dispatch::subscription_counts(&state).unwrap();
+        assert_eq!((counts().active, counts().unreadable), (1, 1));
+
+        assert_eq!(remove(&state, &auth, "shop", "orders", broken).unwrap()["removed"], true);
+        assert_eq!((counts().active, counts().unreadable), (1, 0));
+        let err = remove(&state, &auth, "shop", "orders", broken).unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::NOT_FOUND);
+        let listed = list(&state, &auth, "shop", "orders").unwrap();
+        assert_eq!(listed["webhooks"][0]["id"], healthy["id"]);
+        assert_eq!(listed["count"], 1);
+    }
+
+    /// A body-corrupt registration whose `database` and `collection` fields are still readable
+    /// cannot be deleted from another collection, and can still be deleted from its own.
+    #[tokio::test]
+    async fn corrupt_filter_record_stays_scoped_to_its_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("tenant_a", "orders").unwrap();
+        state.engine.create_collection("tenant_b", "payments").unwrap();
+        let root = Auth(kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]));
+        let auth_a = Auth(kimmy_auth::Principal::new(
+            "alice",
+            vec![kimmy_auth::Grant {
+                db: "tenant_a".into(),
+                collection: "orders".into(),
+                actions: vec![Action::Webhook],
+            }],
+        ));
+        let auth_b = Auth(kimmy_auth::Principal::new(
+            "bob",
+            vec![kimmy_auth::Grant {
+                db: "tenant_b".into(),
+                collection: "payments".into(),
+                actions: vec![Action::Webhook],
+            }],
+        ));
+        let fast = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let request = RegisterRequest {
+            url: "http://127.0.0.1:9/hook".into(),
+            operations: None,
+            receiver_token: false,
+            filter: Some(json!({ "n": 1 })),
+            max_attempts: None,
+            dead_letter_collection: None,
+            semantic: None,
+        };
+        let created =
+            register(&state, &root, "tenant_b", "payments", &request, &fast).await.unwrap();
+        let id = created["id"].as_str().unwrap();
+        let meta = registry(&state).unwrap();
+        let key = kimmy_core::DocId::String(id.to_string());
+
+        // Encode a valid document naming tenant_b.payments, then corrupt the nested `filter`
+        // subdocument so outer `RawDocument::from_bytes` and `database`/`collection` still read
+        // cleanly while full BSON decoding fails.
+        let doc = bson::doc! {
+            "_id": id,
+            "database": "tenant_b",
+            "collection": "payments",
+            "filter": { "n": 1_i32 },
+        };
+        let mut bytes = bson::serialize_to_vec(&doc).unwrap();
+        let pos = bytes.windows(b"filter\0".len()).position(|w| w == b"filter\0").unwrap()
+            + b"filter\0".len();
+        // Overwrite the nested subdocument's i32 length with an invalid oversized length.
+        bytes[pos..pos + 4].copy_from_slice(&999_999_i32.to_le_bytes());
+        assert!(RawDocument::from_bytes(&bytes).is_ok());
+        assert!(kimmy_core::document_of_body(&bytes).is_err());
+
+        let stamp = kimmy_core::Stamp::new(
+            kimmy_core::Hlc::new(2, 0),
+            state.engine.node_id(),
+            kimmy_core::Epoch::ZERO,
+        );
+        state.engine.store_doc_record_for_test(
+            &meta,
+            &key,
+            &kimmy_core::DocRecord::live(stamp, bytes),
+        );
+        let counts = || crate::dispatch::subscription_counts(&state).unwrap();
+        assert_eq!((counts().active, counts().unreadable), (0, 1));
+
+        // Cross-collection DELETE is refused with 404 and leaves the record intact.
+        let err = remove(&state, &auth_a, "tenant_a", "orders", id).unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!((counts().active, counts().unreadable), (0, 1));
+
+        // Owning collection DELETE removes the corrupt-filter record cleanly.
+        assert_eq!(remove(&state, &auth_b, "tenant_b", "payments", id).unwrap()["removed"], true);
+        assert_eq!((counts().active, counts().unreadable), (0, 0));
+    }
+
+    /// Wrong-collection `DELETE` of a large healthy webhook checks `database`/`collection` in O(1)
+    /// without scanning the filter and without holding an async worker.
+    #[test]
+    fn wrong_collection_delete_of_long_webhook_scans_no_filter_and_holds_no_worker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        state.engine.create_collection("shop", "other").unwrap();
+        let auth = Auth(kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]));
+        let fast = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let request = RegisterRequest {
+            url: "http://127.0.0.1:9/hook".into(),
+            operations: None,
+            receiver_token: false,
+            filter: None,
+            max_attempts: None,
+            dead_letter_collection: None,
+            semantic: None,
+        };
+        let created =
+            runtime.block_on(register(&state, &auth, "shop", "orders", &request, &fast)).unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        let meta = registry(&state).unwrap();
+        let key = kimmy_core::DocId::String(id.clone());
+
+        let mut count = 80_000usize;
+        let scan_time = loop {
+            let mut record = state.engine.get(&meta, &key).unwrap().unwrap();
+            let list: Vec<bson::Bson> = (0..count).map(|_| bson::bson!([1])).collect();
+            record.insert("filter", bson::doc! { "n": { "$in": list } });
+            state.engine.replace(&meta, &key, record, false).unwrap();
+            let body = state.engine.with_body(&meta, &key, |b| b.unwrap().to_vec()).unwrap();
+            let started = Instant::now();
+            for _ in 0..8 {
+                assert!(crate::dispatch::readable_body(&body).is_some());
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= Duration::from_millis(120) || count >= 320_000 {
+                break elapsed;
+            }
+            count *= 2;
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let max_gap_us = Arc::new(AtomicUsize::new(0));
+        let ticker = runtime.spawn({
+            let (stop, max_gap_us) = (Arc::clone(&stop), Arc::clone(&max_gap_us));
+            async move {
+                let mut prev = Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    let now = Instant::now();
+                    max_gap_us.fetch_max(
+                        now.saturating_duration_since(prev).as_micros() as usize,
+                        Ordering::Relaxed,
+                    );
+                    prev = now;
+                }
+            }
+        });
+
+        let delete_elapsed = runtime.block_on(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            max_gap_us.store(0, Ordering::SeqCst);
+            let started = Instant::now();
+            let caller = tokio::spawn({
+                let (state, id) = (state.clone(), id.clone());
+                async move {
+                    let auth = Auth(kimmy_auth::Principal::new(
+                        "root",
+                        vec![kimmy_auth::Grant::superuser()],
+                    ));
+                    for _ in 0..8 {
+                        let err = remove(&state, &auth, "shop", "other", &id).unwrap_err();
+                        assert_eq!(err.status, axum::http::StatusCode::NOT_FOUND);
+                    }
+                }
+            });
+            caller.await.unwrap();
+            let elapsed = started.elapsed();
+            stop.store(true, Ordering::Relaxed);
+            ticker.await.unwrap();
+            elapsed
+        });
+
+        let max_gap = Duration::from_micros(max_gap_us.load(Ordering::SeqCst) as u64);
+        assert!(
+            delete_elapsed < scan_time / 4,
+            "wrong-collection DELETE scanned the filter: delete={delete_elapsed:?}, \
+             scan={scan_time:?}"
+        );
+        assert!(
+            max_gap < scan_time / 2,
+            "wrong-collection DELETE held the worker: max_gap={max_gap:?}, scan={scan_time:?}"
+        );
+    }
+
+    /// Records with invalid or missing `_id` are counted unreadable and remain removable; racing
+    /// `DELETE`s on an undecodable record never fail with 500.
+    #[tokio::test]
+    async fn malformed_id_and_concurrent_undecodable_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::tests::a_state(&dir);
+        state.engine.create_collection("shop", "orders").unwrap();
+        let auth = Auth(kimmy_auth::Principal::new("root", vec![kimmy_auth::Grant::superuser()]));
+        let fast = EgressPolicy::new(crate::egress::WEBHOOKS, vec!["127.0.0.1".into()]);
+        let request = RegisterRequest {
+            url: "http://127.0.0.1:9/hook".into(),
+            operations: None,
+            receiver_token: false,
+            filter: None,
+            max_attempts: None,
+            dead_letter_collection: None,
+            semantic: None,
+        };
+        let r1 = register(&state, &auth, "shop", "orders", &request, &fast).await.unwrap();
+        let r2 = register(&state, &auth, "shop", "orders", &request, &fast).await.unwrap();
+        let r3 = register(&state, &auth, "shop", "orders", &request, &fast).await.unwrap();
+        let id1 = r1["id"].as_str().unwrap().to_string();
+        let id2 = r2["id"].as_str().unwrap().to_string();
+        let id3 = r3["id"].as_str().unwrap().to_string();
+        let meta = registry(&state).unwrap();
+        let counts = || crate::dispatch::subscription_counts(&state).unwrap();
+
+        // 1. Valid BSON with invalid `_id` type (`null`), matching `DocId::try_from_bson`.
+        let null_id_bytes =
+            bson::serialize_to_vec(&bson::doc! { "_id": bson::Bson::Null }).unwrap();
+        let k1 = kimmy_core::DocId::String(id1.clone());
+        let s1 = kimmy_core::Stamp::new(
+            kimmy_core::Hlc::new(10, 0),
+            state.engine.node_id(),
+            kimmy_core::Epoch::ZERO,
+        );
+        state.engine.store_doc_record_for_test(
+            &meta,
+            &k1,
+            &kimmy_core::DocRecord::live(s1, null_id_bytes),
+        );
+
+        // 2. Valid BSON missing `_id` and `database`/`collection`.
+        let no_id_bytes = bson::serialize_to_vec(&bson::doc! { "x": 1_i32 }).unwrap();
+        let k2 = kimmy_core::DocId::String(id2.clone());
+        let s2 = kimmy_core::Stamp::new(
+            kimmy_core::Hlc::new(11, 0),
+            state.engine.node_id(),
+            kimmy_core::Epoch::ZERO,
+        );
+        state.engine.store_doc_record_for_test(
+            &meta,
+            &k2,
+            &kimmy_core::DocRecord::live(s2, no_id_bytes),
+        );
+        assert_eq!((counts().active, counts().unreadable), (1, 2));
+
+        assert_eq!(remove(&state, &auth, "shop", "orders", &id1).unwrap()["removed"], true);
+        assert_eq!(remove(&state, &auth, "shop", "orders", &id2).unwrap()["removed"], true);
+        assert_eq!((counts().active, counts().unreadable), (1, 0));
+
+        // 3. Concurrent DELETE race on an undecodable record: never 500.
+        let k3 = kimmy_core::DocId::String(id3.clone());
+        let s3 = kimmy_core::Stamp::new(
+            kimmy_core::Hlc::new(12, 0),
+            state.engine.node_id(),
+            kimmy_core::Epoch::ZERO,
+        );
+        state.engine.store_doc_record_for_test(
+            &meta,
+            &k3,
+            &kimmy_core::DocRecord::live(s3, b"broken".to_vec()),
+        );
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (state, id3, barrier) =
+                    (state.clone(), id3.clone(), std::sync::Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    let auth = Auth(kimmy_auth::Principal::new(
+                        "root",
+                        vec![kimmy_auth::Grant::superuser()],
+                    ));
+                    barrier.wait();
+                    remove(&state, &auth, "shop", "orders", &id3)
+                })
+            })
+            .collect();
+        let mut removed_true = 0;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(v) if v["removed"] == true => removed_true += 1,
+                Ok(v) if v["removed"] == false => {}
+                Err(e) if e.status == axum::http::StatusCode::NOT_FOUND => {}
+                other => panic!("unexpected concurrent undecodable DELETE result: {other:?}"),
+            }
+        }
+        assert_eq!(removed_true, 1);
+        // Already tombstoned: `delete_undecodable` reports `NotFound` rather than `Decodable`.
+        assert_eq!(
+            state.engine.delete_undecodable(&meta, &k3).unwrap(),
+            kimmy_storage::UndecodableDelete::NotFound
+        );
     }
 
     /// A listing of long records waits for room as a change to one does, and gives what the

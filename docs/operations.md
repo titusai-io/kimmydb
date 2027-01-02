@@ -601,10 +601,10 @@ and 200 MiB. The startup log says both: `filter memory: the filters of all open 
   `413 payload_too_large`, also when it is the one that the webhook has. One that fits the share and takes no more than the webhook's filter does now
   is never refused for the others. So where an earlier release has left too many webhooks, or too large ones, each can still be changed in any way that
   leaves its filter out, be given a filter that fits the share and is no larger than its own, or be removed.
-- **Changes to a very large webhook are made one after the other on a small member.** A registration of more than 256 KiB takes memory to read,
-  so a change to one, and a listing of its collection, waits until there is room, and holds no thread meanwhile. One that waits longer than a
-  request may take (`server.request_timeout_secs`) is answered `503 timeout` and can be sent again. A larger member runs more of them at once.
-  A removal reads no filter and waits for none of this.
+- **What reads a very large webhook waits its turn on a small member.** A registration of more than 256 KiB takes memory to read,
+  so a change to one, a listing of its collection, a registration or change that sends a filter of 16 KiB or more, and the delivery pass wait
+  until there is room, and hold no thread meanwhile. A request that waits longer than it may take (`server.request_timeout_secs`) is answered
+  `503 timeout` and can be sent again. A larger member runs more of them at once. A removal waits for none of this.
 - **A registered webhook is never dropped for this.** A member that has more of them than it has room for keeps the filters that fit, reads
   each of the others from its registration when its events are due, and lets it go again. Those deliveries are slower, and none is skipped.
 - A filter that takes more than the whole share is refused with `413 payload_too_large`, because waiting would not help.

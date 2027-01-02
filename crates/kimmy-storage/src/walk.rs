@@ -831,6 +831,10 @@ mod tests {
             }),
             // covers: docs::Engine::for_each_body
             ("for_each_body", |e, c| e.for_each_body(c, WalkScope::Request, |_| Ok(true))),
+            // covers: docs::Engine::for_each_body_or_unreadable
+            ("for_each_body_or_unreadable", |e, c| {
+                e.for_each_body_or_unreadable(c, WalkScope::Request, |_, _| Ok(true))
+            }),
             // covers: summaries::Engine::for_each_doc_view
             ("for_each_doc_view", |e, c| {
                 e.for_each_doc_view(c, WalkScope::Request, |_, _, _, _| Ok(true))

@@ -629,7 +629,9 @@ pub use divergence::{
     DivergenceTracker, Findings as DivergenceFindings, LocalState as DivergenceLocalState,
     PeerAnswer as DivergencePeerAnswer, compare as compare_divergence, next_probe,
 };
-pub use docs::{BulkInsertError, ID_FIELD, RawDocReadOutcome, Seen, WriteOutcome, WriteScope};
+pub use docs::{
+    BulkInsertError, ID_FIELD, RawDocReadOutcome, Seen, UndecodableDelete, WriteOutcome, WriteScope,
+};
 pub use engine::Arrival;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use engine::{ARMED_FAULT, FailPoint};

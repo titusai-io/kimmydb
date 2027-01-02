@@ -62,7 +62,7 @@ async fn a_subscription_may_list_conflict_resolved() {
         .unwrap()
         .to_string();
 
-    let listing = kimmy_api::webhooks::list(&state, &root(), "shop", "orders").unwrap();
+    let listing = list(&state, &root(), "shop", "orders").unwrap();
     let listed = listing["webhooks"]
         .as_array()
         .unwrap()
@@ -855,4 +855,18 @@ async fn a_keeping_conflict_resolved_carries_both_values() {
                 .all(|e| e["loser"]["value"].is_string() && e["winner"]["value"].is_string()),
         "CLAIM (the guard, `receiverToken: true`): both values are sent: {told:#?}"
     );
+}
+
+/// The listing as a value, as the route answers it. One of short records waits for nothing.
+fn list(
+    state: &kimmy_api::SharedState,
+    auth: &kimmy_api::state::Auth,
+    db: &str,
+    coll: &str,
+) -> Result<serde_json::Value, kimmy_api::ApiError> {
+    use futures::FutureExt;
+    let text = kimmy_api::webhooks::listing(state, auth, db, coll)
+        .now_or_never()
+        .expect("it waited for room")?;
+    Ok(serde_json::from_slice(&text).expect("the listing is JSON"))
 }
