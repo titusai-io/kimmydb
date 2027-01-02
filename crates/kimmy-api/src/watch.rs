@@ -1668,6 +1668,7 @@ mod tests {
             "flushed_vectors",
             "for_each_flushed_doc_or_undecodable",
             "held_stamps_through",
+            "is_an_expiry_outlived",
             "made_visible_at",
             "position_and_witnessed",
             "present_retention_pass",
