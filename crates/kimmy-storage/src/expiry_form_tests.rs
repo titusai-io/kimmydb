@@ -1,16 +1,23 @@
-//! What a member that knows no such thing makes of an expiry that names the version it was decided on: an ordinary
-//! delete. The name is in the merge state that goes with the delete, in a form every state already has: a delete whose
-//! version vector does not cover its own stamp. A delete of a `document` collection carries no state otherwise.
+//! An expiry names the version it was decided on (ADR-335), and every member that hears of it ends that version and none
+//! newer: by entries and by pages, in any order, in a collection of either policy. The name is in the merge state that goes
+//! with the delete, in a form every state already has.
 
-use bson::doc;
+use std::sync::Arc;
+
+use bson::{Document, doc};
 use kimmy_core::merge_state::MergeState;
-use kimmy_core::{DocId, DocRecord, MergePolicy, OpKind, OplogEntry};
+use kimmy_core::{DocId, DocRecord, MergePolicy, OpKind, OplogEntry, Place};
 
 use crate::engine::WriterHolder;
 use crate::out_loss_record_tests::of_kind;
-use crate::{CollectionMeta, Engine, SnapshotPage, SnapshotProgress, field_write, tables};
+use crate::{
+    Candidates, CollectionMeta, Engine, ModifySpec, SnapshotPage, SnapshotProgress, field_write,
+    tables,
+};
 
-fn engine() -> (Engine, tempfile::TempDir) {
+const POLICIES: [MergePolicy; 2] = [MergePolicy::Document, MergePolicy::Field];
+
+pub(crate) fn engine() -> (Engine, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     (Engine::open(&dir.path().join("kimmy.redb")).unwrap(), dir)
 }
@@ -20,121 +27,274 @@ fn takes(e: &Engine, from: &Engine, page: &SnapshotPage) -> CollectionMeta {
     e.get_collection("shop", "orders").unwrap()
 }
 
-/// The state that names the version `saw` as what the delete at `at` was decided on.
-fn names(at: kimmy_core::Stamp, saw: kimmy_core::Stamp) -> Vec<u8> {
-    let (at, saw) = (field_write::m_stamp(at), field_write::m_stamp(saw));
-    let mut state = MergeState::default();
-    state.deletes.insert(at, [(saw.writer, saw.hlc)].into());
-    state.vv = [(saw.writer, saw.hlc)].into();
-    state.vv.insert(at.writer, at.hlc);
-    state.encode_compact()
-}
-
-/// The entry of a delete of a `field` collection as the entry of an expiry.
-fn as_expiry(entry: &OplogEntry) -> Vec<u8> {
-    let mut state = field_write::load(entry.meta.as_deref()).unwrap();
-    let at = field_write::m_stamp(entry.stamp);
-    let saw = state.deletes.get_mut(&at).expect("premise: the state holds the delete");
-    assert_eq!(saw.insert(at.writer, at.hlc), Some(at.hlc), "premise: a delete covers itself");
-    // the write before it by the same member, as the lives of the state name it
-    let before = state.lives.keys().next().unwrap().hlc;
-    state.deletes.get_mut(&at).unwrap().insert(at.writer, before);
-    state.encode_compact()
-}
-
-/// Entry by entry and page by page, in a collection of either policy: the document goes, the form stays with the entry
-/// for whoever asks next, and a member behind that one takes it as well.
-#[test]
-fn an_expiry_that_names_its_version_is_an_ordinary_delete_to_a_member_that_does_not_know_it() {
-    for policy in [MergePolicy::Document, MergePolicy::Field] {
-        let (a, _da) = engine();
-        let ca = a.create_collection_with_policy("shop", "orders", policy, None).unwrap();
-        let id = a.insert(&ca, doc! { "_id": 1, "a": 1, "b": "text" }).unwrap();
-        let (b, _db) = engine();
-        let cb = takes(&b, &a, &a.snapshot_page(None, None).unwrap());
-        let (c, _dc) = engine();
-        let cc = takes(&c, &a, &a.snapshot_page(None, None).unwrap());
-        assert!(b.get(&cb, &id).unwrap().is_some() && c.get(&cc, &id).unwrap().is_some());
-        let first = of_kind(&a, OpKind::Insert).remove(0);
-        std::thread::sleep(std::time::Duration::from_millis(3));
-        a.delete(&ca, &id).unwrap();
-        let mut expiry = of_kind(&a, OpKind::Delete).remove(0);
-        expiry.meta = Some(match policy {
-            MergePolicy::Document => names(expiry.stamp, first.stamp),
-            _ => as_expiry(&expiry),
-        });
-
-        // by its entry
-        println!("{policy:?}: {} bytes of state", expiry.meta.as_ref().unwrap().len());
-        assert!(b.apply_remote(&cb, &expiry).unwrap(), "{policy:?}");
-        assert!(b.get(&cb, &id).unwrap().is_none(), "{policy:?}");
-        assert!(!b.apply_remote(&cb, &expiry).unwrap(), "{policy:?}: taken once");
-        let kept = b.oplog_entry(&expiry.stamp).unwrap().expect("it is served onward");
-        assert_eq!(kept, expiry, "{policy:?}: with the form it came in");
-
-        // by a page, with the name as a member that knows it will send it
-        let mut page = b.snapshot_page(None, None).unwrap();
-        assert_eq!(page.deleted_documents.len(), 1);
-        assert_eq!(page.deleted_documents[0].stamp, expiry.stamp);
-        if policy == MergePolicy::Document {
-            assert_eq!(page.deleted_documents[0].meta, None, "this member does not keep it");
-            page.deleted_documents[0].meta = expiry.meta.clone();
+/// The entry of a client's delete as the entry of an expiry that was decided on what the same member had seen before it.
+pub(crate) fn as_expiry(entry: &OplogEntry, saw: kimmy_core::Stamp) -> OplogEntry {
+    let mut expiry = entry.clone();
+    expiry.meta = Some(match &entry.meta {
+        None => Place::meta(entry.stamp, saw),
+        Some(meta) => {
+            let mut state = MergeState::decode_compact(meta).unwrap();
+            let at = field_write::m_stamp(entry.stamp);
+            let seen = state.deletes.get_mut(&at).expect("the state holds the delete");
+            assert_eq!(seen.insert(at.writer, at.hlc), Some(at.hlc), "a delete covers itself");
+            seen.insert(at.writer, saw.hlc);
+            // what the delete dropped, and an expiry keeps by name
+            state.dead.clear();
+            state.encode_compact()
         }
-        takes(&c, &b, &page);
-        assert!(c.get(&cc, &id).unwrap().is_none(), "{policy:?}");
-        let page = c.snapshot_page(None, None).unwrap();
-        assert_eq!(page.deleted_documents.len(), 1, "{policy:?}: and hands it on");
+    });
+    expiry
+}
 
-        // the document is made again above it, and an old version does not come back
-        std::thread::sleep(std::time::Duration::from_millis(3));
-        b.insert(&cb, doc! { "_id": 1, "a": 2 }).unwrap();
-        b.apply_remote(&cb, &first).unwrap();
-        assert_eq!(b.get(&cb, &DocId::Int64(1)).unwrap().unwrap().get("b"), None, "{policy:?}");
+fn pause() {
+    std::thread::sleep(std::time::Duration::from_millis(3));
+}
+
+/// A document that member A inserted, that B wrote again, and that A let expire without having heard of that.
+struct Case {
+    /// The collection without a document, as a page.
+    before: SnapshotPage,
+    a: Engine,
+    ca: CollectionMeta,
+    id: DocId,
+    insert: OplogEntry,
+    newer: OplogEntry,
+    expiry: OplogEntry,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+fn case(policy: MergePolicy) -> Case {
+    let (a, da) = engine();
+    let ca = a.create_collection_with_policy("shop", "orders", policy, None).unwrap();
+    let before = a.snapshot_page(None, None).unwrap();
+    let id = a.insert(&ca, doc! { "_id": 1, "a": 1, "b": "text" }).unwrap();
+    let insert = of_kind(&a, OpKind::Insert).remove(0);
+    let (b, db) = engine();
+    let cb = takes(&b, &a, &a.snapshot_page(None, None).unwrap());
+    pause();
+    b.replace(&cb, &id, doc! { "_id": 1, "a": 2, "b": "text" }, false).unwrap();
+    let newer = of_kind(&b, OpKind::Replace).pop().unwrap();
+    pause();
+    a.delete(&ca, &id).unwrap();
+    let expiry = as_expiry(&of_kind(&a, OpKind::Delete).remove(0), insert.stamp);
+    let stamps = [&insert, &newer, &expiry].map(|entry| entry.stamp);
+    assert!(stamps[0] < stamps[1] && stamps[1] < stamps[2], "premise: {policy:?} {stamps:?}");
+    Case { before, a, ca, id, insert, newer, expiry, _dirs: [da, db] }
+}
+
+/// A member with the collection and no document.
+fn empty_member(case: &Case) -> (Engine, CollectionMeta, tempfile::TempDir) {
+    let (c, dir) = engine();
+    let cc = takes(&c, &case.a, &case.before);
+    (c, cc, dir)
+}
+
+fn stands(e: &Engine, c: &CollectionMeta, id: &DocId) -> Option<i32> {
+    e.get(c, id).unwrap().map(|doc| doc.get_i32("a").unwrap())
+}
+
+/// Removes what it finds.
+struct Remove;
+
+impl ModifySpec for Remove {
+    fn matches(&self, _: &Document) -> kimmy_core::Result<bool> {
+        Ok(true)
+    }
+    fn compare(&self, _: &Document, _: &Document) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+    fn apply(&self, _: &Document) -> Result<Option<Document>, String> {
+        Ok(None)
+    }
+    fn upsert(&self) -> Option<Result<Document, String>> {
+        None
     }
 }
 
-/// A member that goes back to a build that does not know it opens a store whose tombstones hold it: a tombstone as any
-/// other, handed on with what it holds, and a document made again above it stands.
+/// An update of one field of the document.
+pub(crate) struct Set(pub(crate) &'static str, pub(crate) i64);
+
+impl ModifySpec for Set {
+    fn matches(&self, _: &bson::Document) -> kimmy_core::Result<bool> {
+        Ok(true)
+    }
+    fn compare(&self, _: &bson::Document, _: &bson::Document) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+    fn apply(&self, doc: &bson::Document) -> Result<Option<bson::Document>, String> {
+        let mut next = doc.clone();
+        next.insert(self.0, self.1);
+        Ok(Some(next))
+    }
+    fn effects(
+        &self,
+        _: &bson::Document,
+        _: &bson::Document,
+    ) -> Option<Result<kimmy_core::effects::Effects, String>> {
+        let mut effects = kimmy_core::effects::Effects::new();
+        let path = kimmy_core::merge_state::Path::flat(self.0).unwrap();
+        effects.set(path, kimmy_core::merge_state::Value::Int64(self.1));
+        Some(Ok(effects))
+    }
+    fn upsert(&self) -> Option<Result<bson::Document, String>> {
+        None
+    }
+}
+const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+
 #[test]
-fn a_stored_tombstone_that_names_its_version_is_an_ordinary_one_to_a_member_that_does_not_know_it()
-{
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kimmy.redb");
-    let (id, stamps) = {
-        let e = Engine::open(&path).unwrap();
-        let c =
-            e.create_collection_with_policy("shop", "orders", MergePolicy::Document, None).unwrap();
-        let id = e.insert(&c, doc! { "_id": 1, "a": 1 }).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(3));
-        e.delete(&c, &id).unwrap();
-        let first = of_kind(&e, OpKind::Insert).remove(0);
-        let last = of_kind(&e, OpKind::Delete).remove(0).stamp;
-        let mut record = DocRecord::tombstone_of(last, &id);
-        record.meta = Some(names(last, first.stamp));
-        let txn = e.begin_write(WriterHolder::Replication).unwrap();
-        crate::live_count::put_record(
-            &txn,
-            &mut txn.open_table(tables::DOCS).unwrap(),
-            c.id.0,
-            &crate::docs::doc_key(&id).unwrap(),
-            &crate::codec::encode_doc_record(&record),
-        )
-        .unwrap();
-        txn.commit().unwrap();
-        (id, (first, last))
-    };
-    let e = Engine::open(&path).unwrap();
-    let c = e.get_collection("shop", "orders").unwrap();
-    assert!(e.get(&c, &id).unwrap().is_none());
-    assert!(!e.apply_remote(&c, &stamps.0).unwrap(), "the version it ended stays away");
-    assert!(e.get(&c, &id).unwrap().is_none());
-    let page = e.snapshot_page(None, None).unwrap();
-    assert_eq!(page.deleted_documents.len(), 1);
-    assert_eq!(page.deleted_documents[0].meta, Some(names(stamps.1, stamps.0.stamp)));
-    let (other, _dir) = engine();
-    let at_other = takes(&other, &e, &page);
-    assert!(other.get(&at_other, &id).unwrap().is_none());
-    std::thread::sleep(std::time::Duration::from_millis(3));
-    e.insert(&c, doc! { "_id": 1, "a": 2 }).unwrap();
-    assert_eq!(e.get(&c, &id).unwrap().unwrap().get_i32("a").unwrap(), 2);
+fn an_expiry_ends_the_version_it_saw_and_none_newer_in_any_order_of_entries() {
+    for policy in POLICIES {
+        let case = case(policy);
+        let entries = [&case.insert, &case.newer, &case.expiry];
+        for order in ORDERS {
+            let (c, cc, _dir) = empty_member(&case);
+            for i in order {
+                c.apply_remote(&cc, entries[i]).unwrap();
+            }
+            assert_eq!(stands(&c, &cc, &case.id), Some(2), "{policy:?} {order:?}");
+            for entry in entries {
+                assert!(!c.apply_remote(&cc, entry).unwrap(), "{policy:?} {order:?}: once more");
+                let kept = c.oplog_entry(&entry.stamp).unwrap();
+                assert_eq!(kept.as_ref(), Some(entry), "{policy:?} {order:?}: served onward");
+            }
+            assert_eq!(stands(&c, &cc, &case.id), Some(2), "{policy:?} {order:?}");
+            assert_eq!(c.count(&cc, crate::WalkScope::Request).unwrap(), 1);
+        }
+        // without the newer version the document is gone
+        for order in [[0, 2], [2, 0]] {
+            let (c, cc, _dir) = empty_member(&case);
+            for i in order {
+                c.apply_remote(&cc, entries[i]).unwrap();
+            }
+            assert_eq!(stands(&c, &cc, &case.id), None, "{policy:?} {order:?}");
+            assert_eq!(c.count(&cc, crate::WalkScope::Request).unwrap(), 0);
+        }
+    }
+}
+
+/// The page of a member that holds the expiry, and that of one that holds the newer version, in both orders; and a page of a
+/// member that took the expiry by a page.
+#[test]
+fn a_page_carries_the_version_an_expiry_ended() {
+    for policy in POLICIES {
+        let case = case(policy);
+        let holds = |entries: &[&OplogEntry]| {
+            let (c, cc, dir) = empty_member(&case);
+            for entry in entries {
+                c.apply_remote(&cc, entry).unwrap();
+            }
+            (c, dir)
+        };
+        let (gone, _dg) = holds(&[&case.insert, &case.expiry]);
+        let (newer, _dn) = holds(&[&case.insert, &case.newer]);
+        let tombstone = |e: &Engine| {
+            let page = e.snapshot_page(None, None).unwrap();
+            assert_eq!(page.deleted_documents.len(), 1, "{policy:?}");
+            page.deleted_documents[0].clone()
+        };
+        let (second, _ds) = engine();
+        takes(&second, &gone, &gone.snapshot_page(None, None).unwrap());
+        assert_eq!(tombstone(&second), tombstone(&gone), "{policy:?}: whole, and handed on so");
+        if policy == MergePolicy::Document {
+            assert_eq!(tombstone(&gone).meta, case.expiry.meta);
+        }
+        for from in [[&gone, &newer], [&newer, &gone], [&second, &newer], [&newer, &second]] {
+            let (c, _dir) = engine();
+            let mut cc = None;
+            for from in from {
+                cc = Some(takes(&c, from, &from.snapshot_page(None, None).unwrap()));
+            }
+            assert_eq!(stands(&c, &cc.unwrap(), &case.id), Some(2), "{policy:?}");
+        }
+        // and with an entry after the page
+        let (c, _dir) = engine();
+        let cc = takes(&c, &second, &second.snapshot_page(None, None).unwrap());
+        assert_eq!(stands(&c, &cc, &case.id), None, "{policy:?}");
+        assert!(c.apply_remote(&cc, &case.newer).unwrap(), "{policy:?}");
+        assert_eq!(stands(&c, &cc, &case.id), Some(2), "{policy:?}");
+    }
+}
+
+/// A document is made again after the expiry, and a client deletes it: both end what the expiry had seen, and the newer version
+/// that it had not seen.
+#[test]
+fn a_write_after_an_expiry_and_a_clients_delete_are_what_they_were() {
+    for policy in POLICIES {
+        let case = case(policy);
+        let (c, cc, _dir) = empty_member(&case);
+        for entry in [&case.insert, &case.expiry] {
+            c.apply_remote(&cc, entry).unwrap();
+        }
+        c.insert(&cc, doc! { "_id": 1, "a": 3 }).unwrap();
+        assert!(!c.apply_remote(&cc, &case.insert).unwrap());
+        assert_eq!(c.get(&cc, &case.id).unwrap(), Some(doc! { "_id": 1, "a": 3 }), "{policy:?}");
+        c.apply_remote(&cc, &case.newer).unwrap();
+        assert_eq!(
+            stands(&c, &cc, &case.id),
+            Some(3),
+            "{policy:?}: the newest write of each field"
+        );
+        // the state holds an expiry and two lives, one of them awake by the write of another member
+        pause();
+        assert!(c.delete(&cc, &case.id).unwrap(), "{policy:?}");
+        assert_eq!(stands(&c, &cc, &case.id), None, "{policy:?}");
+        for entry in [&case.newer, &case.expiry, &case.insert] {
+            c.apply_remote(&cc, entry).unwrap();
+        }
+        assert_eq!(
+            stands(&c, &cc, &case.id),
+            None,
+            "{policy:?}: a client's delete ends all it saw"
+        );
+    }
+}
+
+/// A client deletes a document that an expiry did not end. The state is read whole for that: without its cells it would
+/// look as if nothing stood.
+#[test]
+fn a_document_that_an_expiry_left_standing_can_be_deleted() {
+    for policy in POLICIES {
+        let case = case(policy);
+        for by_modify in [false, true] {
+            let (c, cc, _dir) = empty_member(&case);
+            for entry in [&case.expiry, &case.newer] {
+                c.apply_remote(&cc, entry).unwrap();
+            }
+            if by_modify {
+                let key = crate::docs::doc_key(&case.id).unwrap();
+                let spec: Arc<dyn ModifySpec + Send + Sync> = Arc::new(Remove);
+                let at = Arc::new(Candidates::Keys(vec![key]));
+                assert!(c.find_and_modify_first(&cc, &at, &spec).unwrap().modified);
+            } else {
+                assert!(c.delete(&cc, &case.id).unwrap(), "{policy:?}");
+            }
+            assert_eq!(stands(&c, &cc, &case.id), None, "{policy:?}");
+        }
+    }
+}
+
+/// A stored tombstone keeps the version through a page and through what is taken over it.
+#[test]
+fn a_stored_tombstone_keeps_the_version() {
+    let case = case(MergePolicy::Document);
+    let mut record = DocRecord::tombstone_of(case.expiry.stamp, &case.id);
+    record.meta.clone_from(&case.expiry.meta);
+    let txn = case.a.begin_write(WriterHolder::Replication).unwrap();
+    crate::live_count::put_record(
+        &txn,
+        &mut txn.open_table(tables::DOCS).unwrap(),
+        case.ca.id.0,
+        &crate::docs::doc_key(&case.id).unwrap(),
+        &crate::codec::encode_doc_record(&record),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    assert_eq!(stands(&case.a, &case.ca, &case.id), None);
+    assert!(!case.a.apply_remote(&case.ca, &case.insert).unwrap());
+    assert_eq!(stands(&case.a, &case.ca, &case.id), None);
+    let page = case.a.snapshot_page(None, None).unwrap();
+    assert_eq!(page.deleted_documents[0].meta, case.expiry.meta);
+    assert!(case.a.apply_remote(&case.ca, &case.newer).unwrap());
+    assert_eq!(stands(&case.a, &case.ca, &case.id), Some(2));
 }

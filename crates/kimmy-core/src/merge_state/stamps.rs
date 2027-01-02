@@ -9,10 +9,14 @@ use super::state::MergeState;
 use super::types::MStamp;
 
 impl MergeState {
-    /// The stamps of the lives of the state that are not marked dead: the lives a read can render and a
-    /// member that takes the state in brings back.
+    /// The stamps of the lives of the state that are neither marked dead nor asleep ([`MergeState::asleep`]): the lives a
+    /// read can render and a member that takes the state in brings back.
     pub fn alive_lives(&self) -> impl Iterator<Item = MStamp> + '_ {
-        self.lives.keys().filter(|life| !self.dead.contains(*life)).copied()
+        let asleep = self.asleep();
+        self.lives
+            .keys()
+            .filter(move |life| !self.dead.contains(*life) && !asleep.contains(*life))
+            .copied()
     }
 
     /// The stamp of every write the state records: its lives, its deletes, its registers and its counter

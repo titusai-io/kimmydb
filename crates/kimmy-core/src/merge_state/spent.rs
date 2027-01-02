@@ -23,27 +23,38 @@
 //! off the join is the one every earlier release has, and takes a state that a writer has shortened as any other: the
 //! life comes back dead, or not at all.
 //!
+//! An expiry (ADR-335) is not one of these deletes: it kills no life. What it put to sleep is left out by a rule of its
+//! own ([`super::expiry`]).
+//!
 //! The deletes all stay, and a new life still lists them all: a member that holds an older delete the new life did
 //! not name would take the new life for one that delete killed.
 
+use super::expiry::Expiries;
 use super::join::JoinOptions;
-use super::state::{Life, MergeState};
+use super::state::{Life, MergeState, cov};
 use super::types::MStamp;
 use crate::hlc::Hlc;
 
 impl MergeState {
-    /// The highest stamp a spent life of this state can have: a life was made after a delete at or above it.
-    fn remade_after(&self) -> Option<Hlc> {
+    /// The highest stamp a spent life of this state can have: a life was made after a delete at or above it. `expiry` tells
+    /// which of the stamps that a life has seen are no deletes.
+    fn remade_after(&self, expiry: impl Fn(&MStamp) -> bool) -> Option<Hlc> {
         self.lives
             .iter()
-            .filter_map(|(made, life)| life.seen.last().map(|delete| delete.hlc.min(made.hlc)))
+            .filter_map(|(made, life)| {
+                let delete = life.seen.iter().rev().find(|end| !expiry(end))?;
+                Some(delete.hlc.min(made.hlc))
+            })
             .max()
+    }
+
+    fn is_expiry(&self, stamp: &MStamp) -> bool {
+        self.deletes.get(stamp).is_some_and(|saw| !cov(saw, stamp))
     }
 
     /// Whether the state holds a delete at or above `life` that `seen` does not name.
     fn holds_the_delete_of(&self, life: &MStamp, made: Option<&Life>) -> bool {
-        self.deletes
-            .keys()
+        self.full_deletes()
             .rev()
             .take_while(|delete| delete.hlc >= life.hlc)
             .any(|delete| made.is_none_or(|made| !made.seen.contains(delete)))
@@ -54,7 +65,11 @@ impl MergeState {
         if self.dead.is_empty() {
             return;
         }
-        let upto = if o.spent_without_remake() { Some(Hlc::MAX) } else { self.remade_after() };
+        let upto = if o.spent_without_remake() {
+            Some(Hlc::MAX)
+        } else {
+            self.remade_after(|end| self.is_expiry(end))
+        };
         let Some(upto) = upto else { return };
         let spent: Vec<MStamp> = self
             .dead
@@ -76,7 +91,7 @@ impl MergeState {
     pub fn has_spent(&self, life: &MStamp) -> bool {
         !self.lives.contains_key(life)
             && self.has_seen(life)
-            && self.remade_after().is_some_and(|upto| life.hlc <= upto)
+            && self.remade_after(|end| self.is_expiry(end)).is_some_and(|upto| life.hlc <= upto)
             && self.holds_the_delete_of(life, None)
     }
 
@@ -86,7 +101,13 @@ impl MergeState {
 }
 
 /// The lives one of the two states lists and the other has spent. The caller drops those that are dead in the join.
-pub(super) fn dropped_by_a_side(s: &MergeState, t: &MergeState, o: &JoinOptions) -> Vec<MStamp> {
+/// The two are without their `expiries`.
+pub(super) fn dropped_by_a_side(
+    s: &MergeState,
+    t: &MergeState,
+    o: &JoinOptions,
+    expiries: &Expiries,
+) -> Vec<MStamp> {
     let mut gone = Vec::new();
     for (lists, other) in [(s, t), (t, s)] {
         let mut upto = None;
@@ -95,7 +116,8 @@ pub(super) fn dropped_by_a_side(s: &MergeState, t: &MergeState, o: &JoinOptions)
             {
                 continue;
             }
-            let upto = *upto.get_or_insert_with(|| other.remade_after());
+            let upto =
+                *upto.get_or_insert_with(|| other.remade_after(|end| expiries.contains_key(end)));
             if upto.is_some_and(|upto| life.hlc <= upto)
                 && other.holds_the_delete_of(life, Some(made))
             {

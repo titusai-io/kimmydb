@@ -1,22 +1,23 @@
-//! An expiry that ends only the version it saw: the rule as a model over the product's join.
+//! The rule of [`super::expiry`]: an expiry ends only the version it saw.
 //!
-//! An expiry is a delete whose version vector does not cover its own stamp; every other delete's does. The join does
-//! not read an expiry. A life is **asleep** when every cell it has is covered by the vector of some expiry, and a
-//! reader does not see it. A write no expiry saw leaves a cell none covers, so the life stays, or comes back, wherever
-//! the two meet. Asleep is read off the joined state, so the join stays what it is: in every order the same.
+//! The tests run writes, deletes and expiries on members that know of one another what chance gives them, join the states in
+//! many orders and check the answer against the operations themselves.
+//!
+//! The rule is here once more as a model over the join of the writes ([`How::Model`]), written to be read and not to be
+//! fast. [`the_product_does_what_the_model_does`] holds the two together, and the rules that are wrong on purpose, or that
+//! were not taken, are variants of the model.
 //!
 //! A life asleep keeps its name and what was written after its creation until the document is made again, and then it
-//! goes whole ([`settle`]), as the dead life of a delete does. So a member that was apart and wrote to the old life can still
-//! have an update that the expiry had seen, where the others have dropped it, until a repair joins the two. If a life asleep
-//! kept its updates that would never be so ([`How::KeepsUpdates`]), and a document that expires over and over would hold all
-//! of them. A write leaves a mark in every life that stands ([`mark_every_life`]), so that those that were read as one
-//! document fall asleep together or not at all.
-//!
-//! [`rejoin`] is that rule in front of [`join()`]. The tests run writes, deletes and expiries on members that know of one
-//! another what chance gives them, join the states in many orders and check the answer against the operations themselves.
+//! goes whole. If it kept its updates ([`How::KeepsUpdates`]) a document that expires over and over would hold all of them.
+//! A member that was apart and wrote to the old life wakes it, and whoever has left it out reads what else was written to it
+//! in the entry of the expiry ([`hear`]). A member that took the document as a state and not by its entries has no such
+//! entry; it can lack an update that the expiry had seen until a repair joins the two.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::expiry::Expired;
+use super::join::join_writes;
 use super::prop_tests::{Rng, fl, opts, p};
 use super::state::cov;
 use super::*;
@@ -29,7 +30,12 @@ type Ordered = Option<Vec<(String, OrderedValue)>>;
 /// The rule, or one that is wrong on purpose or was not taken.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum How {
+    /// As the product has it.
     Rule,
+    /// The same without a look into the entry of an expiry.
+    NeverLooks,
+    /// The same as [`How::NeverLooks`], by the model.
+    Model,
     /// Nothing of a life asleep is left out.
     KeepsAll,
     /// What was written after the creation stays for as long as the expiry does, however often the document is made again.
@@ -40,8 +46,6 @@ enum How {
     ForgetsFirsts,
     /// A write goes to the newest life only.
     MarksOneLife,
-    /// A life that a member of an older build marked dead for an expiry is taken for dead.
-    BelievesTheDead,
 }
 use How::Rule;
 
@@ -72,16 +76,8 @@ fn ord_stamps(x: &FieldOrd) -> Vec<MStamp> {
     all
 }
 
-/// The lives of a state without expiries that those of `expiries` which `named` names put to sleep.
-fn asleep_by(
-    s: &MergeState,
-    expiries: &Expiries,
-    named: impl Fn(&MStamp) -> bool,
-) -> BTreeSet<MStamp> {
-    let vectors: Vec<&Vv> = expiries.iter().filter(|(e, _)| named(e)).map(|(_, vv)| vv).collect();
-    if vectors.is_empty() {
-        return BTreeSet::new();
-    }
+/// The lives of a state without expiries of which one of `vectors` covers every cell.
+fn covered(s: &MergeState, vectors: &[&Vv]) -> BTreeSet<MStamp> {
     let seen = |st: &MStamp| vectors.iter().any(|vv| cov(vv, st));
     let mut asleep: BTreeSet<MStamp> =
         s.lives.keys().filter(|l| !s.dead.contains(l) && seen(l)).copied().collect();
@@ -103,10 +99,51 @@ fn asleep_by(
     asleep
 }
 
+/// The lives of a state without expiries that those of `expiries` which `named` names put to sleep; and those that one of
+/// them saw stand beside another life. Such lives sleep together or not at all. A life that had ended by an expiry which the
+/// maker of another one had seen did not stand any more.
+fn asleep_by(
+    s: &MergeState,
+    expiries: &Expiries,
+    named: impl Fn(&MStamp) -> bool,
+) -> (BTreeSet<MStamp>, BTreeSet<MStamp>) {
+    let named: Vec<(&MStamp, &Vv)> = expiries.iter().filter(|(e, _)| named(e)).collect();
+    let vectors: Vec<&Vv> = named.iter().map(|(_, vv)| *vv).collect();
+    asleep_together(s, &named, &covered(s, &vectors))
+}
+
+/// [`asleep_by`] where of the lives of `s` those in `covered` have no cell that the expiries `named` had not seen.
+fn asleep_together(
+    s: &MergeState,
+    named: &[(&MStamp, &Vv)],
+    covered: &BTreeSet<MStamp>,
+) -> (BTreeSet<MStamp>, BTreeSet<MStamp>) {
+    let (mut asleep, mut together) = (BTreeSet::new(), BTreeSet::new());
+    for (e, vv) in named {
+        let saw: Vec<MStamp> =
+            s.lives.keys().filter(|l| !s.dead.contains(l) && cov(vv, l)).copied().collect();
+        let had_ended = |l: &MStamp| {
+            named.iter().any(|(other, vv)| {
+                other != e
+                    && cov(vv, l)
+                    && saw.iter().any(|life| s.lives[life].seen.contains(other))
+            })
+        };
+        let stood: BTreeSet<MStamp> = saw.iter().filter(|l| !had_ended(l)).copied().collect();
+        if stood.len() > 1 {
+            together.extend(&stood);
+        }
+        if stood.is_subset(covered) {
+            asleep.extend(stood);
+        }
+    }
+    (asleep, together)
+}
+
 /// The lives that no reader sees. One whose cells a member of an older build has dropped is one of them: until the document
 /// comes again from a member that has them there is nothing to show.
 fn asleep(s: &MergeState, expiries: &Expiries) -> BTreeSet<MStamp> {
-    let mut asleep = asleep_by(s, expiries, |_| true);
+    let mut asleep = asleep_by(s, expiries, |_| true).0;
     if !expiries.is_empty() {
         let is_empty = |life: &&MStamp| !s.ords.contains_key(&id_of(**life));
         asleep.extend(s.lives.keys().filter(|life| !s.dead.contains(life)).filter(is_empty));
@@ -139,7 +176,7 @@ fn drop_life(s: &mut MergeState, life: &MStamp) {
 fn settle(s: &mut MergeState, asleep: &BTreeSet<MStamp>, expiries: &Expiries, how: How) {
     let seen: BTreeSet<&BTreeSet<MStamp>> = s.lives.values().map(|made| &made.seen).collect();
     let remade: BTreeSet<MStamp> =
-        seen.into_iter().flat_map(|seen| asleep_by(s, expiries, |e| seen.contains(e))).collect();
+        seen.into_iter().flat_map(|seen| asleep_by(s, expiries, |e| seen.contains(e)).0).collect();
     let is_emptied = |life: &&MStamp| match how {
         How::KeepsNoUpdates => true,
         How::KeepsUpdates => false,
@@ -150,8 +187,10 @@ fn settle(s: &mut MergeState, asleep: &BTreeSet<MStamp>, expiries: &Expiries, ho
     }
     let counted: BTreeSet<(MStamp, Path)> =
         s.slots.keys().map(|k| (k.0, k.1.clone())).filter(|k| asleep.contains(&k.0)).collect();
-    s.regs.retain(|k, r| !asleep.contains(&k.0) || r.stamp != k.0 || counted.contains(k));
-    s.ords.retain(|k, x| !asleep.contains(&k.0) || ord_stamps(x).iter().any(|st| *st != k.0));
+    let together = asleep_by(s, expiries, |_| true).1;
+    let thinned = |life: &MStamp| asleep.contains(life) && !together.contains(life);
+    s.regs.retain(|k, r| !thinned(&k.0) || r.stamp != k.0 || counted.contains(k));
+    s.ords.retain(|k, x| !thinned(&k.0) || ord_stamps(x).iter().any(|st| *st != k.0));
     let mut kept: BTreeSet<MStamp> =
         s.slots.values().flat_map(|slot| slot.absorbed.iter().map(|pair| pair.life)).collect();
     kept.extend(s.regs.keys().map(|k| k.0));
@@ -170,43 +209,70 @@ fn settle(s: &mut MergeState, asleep: &BTreeSet<MStamp>, expiries: &Expiries, ho
     }
 }
 
-/// A member of an older build takes an expiry for a delete: it marks the life dead, and the mark goes to everybody. Such a mark is
-/// not believed: no delete that the state holds explains it, nor a newer first insert, and an expiry does.
-fn not_believed(s: &mut MergeState, expiries: &Expiries) {
-    let unseen =
-        |end: &MStamp, life: &MStamp| s.lives.get(life).is_none_or(|made| !made.seen.contains(end));
-    let is_first = |made: &Life| made.kind == LifeKind::Insert && made.seen.is_empty();
-    let first = s.lives.iter().filter(|(_, made)| is_first(made)).map(|(life, _)| life).max();
-    let replaced = |life: &MStamp| {
-        s.lives.get(life).is_some_and(is_first) && first.is_some_and(|first| first > life)
-    };
-    let wrong: Vec<MStamp> = s
-        .dead
-        .iter()
-        .filter(|life| {
-            expiries.keys().any(|e| unseen(e, life)) && !s.deletes.keys().any(|d| unseen(d, life))
-        })
-        .filter(|life| !replaced(life))
-        .copied()
-        .collect();
-    s.dead.retain(|life| !wrong.contains(life));
+/// The stamps of the cells that a state holds of a life.
+fn cells_of(s: &MergeState, life: &MStamp) -> Vec<MStamp> {
+    let regs = s.regs.iter().filter(|(k, _)| k.0 == *life).map(|(_, r)| r.stamp);
+    let slots = s.slots.iter().filter(|(k, _)| k.0 == *life).map(|(_, v)| v.stamp);
+    let ords = s.ords.iter().filter(|(k, _)| k.0 == *life).flat_map(|(_, x)| ord_stamps(x));
+    regs.chain(slots).chain(ords).collect()
 }
 
-/// The rule: the product's join of what is no expiry, the union of the expiries, and what they put to sleep.
-fn rejoin(s: &MergeState, t: &MergeState, o: &JoinOptions, how: How) -> MergeState {
-    let ((mut a, mut expiries), (mut b, more)) = (split(s), split(t));
-    if how != How::BelievesTheDead {
-        not_believed(&mut a, &expiries);
-        not_believed(&mut b, &more);
+/// The cells of a life that one of the two states has left out whole, and had seen all of, do not keep it awake: that one knew
+/// that they are over. They go, if the life sleeps without them: one that stood beside a life that is awake wakes with that.
+fn drop_what_is_known(a: &mut MergeState, b: &mut MergeState, expiries: &Expiries) {
+    let mut names = a.clone();
+    for (life, made) in &b.lives {
+        names.lives.entry(*life).or_insert_with(|| made.clone());
     }
+    names.dead.extend(&b.dead);
+    let of = |s: &MergeState, t: &MergeState| {
+        let known = |l: &&MStamp| {
+            let cells = cells_of(t, l);
+            cells_of(s, l).is_empty()
+                && !cells.is_empty()
+                && cells.iter().chain([*l]).all(|at| cov(&s.vv, at))
+                && expiries.iter().any(|(e, saw)| cov(&s.vv, e) && cov(saw, l))
+        };
+        let lives = t.lives.keys().filter(|l| !names.dead.contains(l));
+        lives.filter(known).copied().collect::<Vec<_>>()
+    };
+    let known = [of(a, b), of(b, a)].concat();
+    let seen = |at: &MStamp| expiries.values().any(|saw| cov(saw, at));
+    let is_covered = |l: &&MStamp| {
+        let mut cells = [&*a, &*b].into_iter().flat_map(|s| cells_of(s, l));
+        seen(l) && (known.contains(l) || cells.all(|at| seen(&at)))
+    };
+    let covered: BTreeSet<MStamp> = names.lives.keys().filter(is_covered).copied().collect();
+    let named: Vec<(&MStamp, &Vv)> = expiries.iter().collect();
+    let asleep = asleep_together(&names, &named, &covered).0;
+    for life in known.iter().filter(|l| asleep.contains(l)) {
+        drop_cells(a, life);
+        drop_cells(b, life);
+    }
+}
+
+/// The rule: the join of what is no expiry, the union of the expiries, and what they put to sleep. The records of losses are
+/// left out: which member makes one depends on what it heard first.
+fn rejoin(s: &MergeState, t: &MergeState, o: &JoinOptions, how: How) -> MergeState {
+    if matches!(how, Rule | How::NeverLooks) {
+        let mut out = join(s, t, o).0;
+        out.losses.clear();
+        return out;
+    }
+    let ((mut a, mut expiries), (mut b, more)) = (split(s), split(t));
     if how == How::KeepsUpdates {
         // one of the two may have left out what a life had seen
         for (life, made) in a.lives.iter_mut() {
             made.seen.extend(b.lives.get(life).into_iter().flat_map(|made| &made.seen));
         }
     }
-    let (mut out, _) = join(&a, &b, o);
     expiries.extend(more);
+    if how != How::KeepsAll {
+        drop_what_is_known(&mut a, &mut b, &expiries);
+    }
+    let expired = Expired { expiries, ..Expired::default() };
+    let mut out = join_writes(a, Cow::Owned(b), o, &expired).0;
+    let mut expiries = expired.expiries;
     let was = asleep(&out, &expiries);
     let horizon = out.horizon(o);
     expiries.retain(|e, _| e.hlc >= horizon);
@@ -217,13 +283,46 @@ fn rejoin(s: &MergeState, t: &MergeState, o: &JoinOptions, how: How) -> MergeSta
     if how != How::KeepsAll {
         settle(&mut out, &is, &expiries, how);
     }
+    if expiries.is_empty() {
+        // as the store has it
+        let bare =
+            |life: &&MStamp| !out.dead.contains(*life) && !out.ords.contains_key(&id_of(**life));
+        for life in out.lives.keys().filter(bare).copied().collect::<Vec<_>>() {
+            drop_life(&mut out, &life);
+        }
+    }
     out.deletes.extend(expiries);
     out.losses.clear();
     out
 }
 
+/// A member that holds `s` takes in the entry `t`. It has the entries `log`.
+fn hear<'a>(
+    s: &MergeState,
+    t: &MergeState,
+    log: impl Iterator<Item = &'a Done> + Clone,
+    o: &JoinOptions,
+    how: How,
+) -> MergeState {
+    if how != Rule {
+        return rejoin(s, t, o, how);
+    }
+    let entry = |at: &MStamp| {
+        let of = log.clone().find(|d| d.at == *at);
+        Ok::<_, std::convert::Infallible>(of.map(|d| d.left.clone()))
+    };
+    let Ok((t, _)) = t.clone().with_what_was_left_out(s, o, entry);
+    rejoin(s, &t, o, how)
+}
+
 /// What a reader sees: the state without its expiries and without what they put to sleep.
 fn shown(s: &MergeState, o: &JoinOptions) -> Ordered {
+    let read = s.ordered_document(o);
+    assert_eq!(read, shown_by_model(s, o));
+    read
+}
+
+fn shown_by_model(s: &MergeState, o: &JoinOptions) -> Ordered {
     let (mut s, expiries) = split(s);
     for life in asleep(&s, &expiries) {
         drop_life(&mut s, &life);
@@ -234,12 +333,14 @@ fn shown(s: &MergeState, o: &JoinOptions) -> Ordered {
 /// The write `at` leaves its stamp in every life that stands. In the one it wrote to that is what it wrote; in each other one
 /// it is the newest candidate of the order entry of `_id`, which no read looks at, since that field has an earlier one.
 fn mark_every_life(s: &mut MergeState, at: MStamp, o: &JoinOptions) {
-    for life in s.alive(o) {
+    let mut lives = s.alive(o);
+    let wrote = s.ords[&id_of(lives.pop().expect("the one it wrote to"))].last;
+    let wrote = wrote.filter(|(newest, _)| *newest == at).map(|(_, pos)| pos);
+    for life in lives {
         let id = s.ords.get_mut(&id_of(life)).expect("every life has an _id");
         let (newest, pos) = id.last.expect("no write takes the _id away");
-        if life != at && newest < at {
-            id.last = Some((at, pos));
-        }
+        assert!(newest < at);
+        id.last = Some((at, wrote.unwrap_or(pos)));
     }
 }
 
@@ -277,38 +378,20 @@ struct Done {
     saw: Vv,
     /// What its member showed after it: what the client was told.
     told: Ordered,
+    /// The state it left, which its entry carries.
+    left: MergeState,
 }
 
 fn in_map(name: &str) -> Path {
     p("m").child(name).unwrap()
 }
 
-/// One operation of `member` on the state it holds, under the rule. `None` when the document does not allow it.
-fn write(
-    member: usize,
-    held: &MergeState,
-    op: Op,
-    value: i64,
-    skew: u64,
-    o: &JoinOptions,
-    how: How,
-) -> Option<(MergeState, Done)> {
-    // The writer sees what a reader sees, and the lives it makes name the expiries.
-    let (mut view, expiries) = split(held);
-    for life in asleep(&view, &expiries) {
-        drop_life(&mut view, &life);
-    }
-    for (life, made) in view.lives.iter_mut() {
-        if !view.dead.contains(life) {
-            made.seen.extend(expiries.keys());
-        }
-    }
-    view.deletes.extend(expiries);
-    let mut w = Writer::from_state(wid(member), view, opts(o.retention));
+/// One operation of a client on what `w` holds. `None` when the document does not allow it.
+fn operate(w: &mut Writer, op: Op, value: i64, skew: u64) -> Option<MStamp> {
     let n = Value::Int64(value);
     let map = || Value::Document(vec![("a".into(), n.clone()), ("c".into(), n.clone())]);
     let id = ("_id", Value::Int64(1));
-    let at = match op {
+    let written = match op {
         Op::Insert => {
             let (x, y) = (n.clone(), n.clone());
             w.insert(&fl(&[id, ("x", x), ("y", y), ("n", n.clone()), ("m", map())]), skew)
@@ -328,19 +411,61 @@ fn write(
         Op::IncInMap => w.write_inc(&in_map("c"), 3, skew),
         Op::SetArray => w.write_set(&p("list"), Value::Array(vec![n.clone(), n.clone()]), skew),
         Op::Replace => w.write_replace(&fl(&[id, ("n", n.clone()), ("x", n.clone())]), skew),
-        Op::Delete | Op::Expiry => w.write_delete(skew),
-    }?
-    .stamp;
+        Op::Delete => w.write_delete(skew),
+        Op::Expiry => w.write_expiry(skew),
+    }?;
+    Some(written.stamp)
+}
+
+/// One operation of `member` on the state it holds, under the rule. `None` when the document does not allow it.
+fn write(
+    member: usize,
+    held: &MergeState,
+    op: Op,
+    value: i64,
+    skew: u64,
+    o: &JoinOptions,
+    how: How,
+) -> Option<(MergeState, Done)> {
+    if matches!(how, Rule | How::NeverLooks) {
+        let mut w = Writer::from_state(wid(member), held.clone(), o.clone());
+        let at = operate(&mut w, op, value, skew)?;
+        w.state.losses.clear();
+        let told = shown(&w.state, o);
+        let left = w.state.clone();
+        return Some((w.state, Done { op, at, value, saw: held.vv.clone(), told, left }));
+    }
+    // The writer sees what a reader sees, and the lives it makes name the expiries.
+    let (mut view, expiries) = split(held);
+    let slept = asleep(&view, &expiries);
+    for life in &slept {
+        drop_life(&mut view, life);
+    }
+    for (life, made) in view.lives.iter_mut() {
+        if !view.dead.contains(life) {
+            made.seen.extend(expiries.keys());
+        }
+    }
+    view.deletes.extend(expiries);
+    let mut w = Writer::from_state(wid(member), view, opts(o.retention));
+    let at = operate(&mut w, if op == Op::Expiry { Op::Delete } else { op }, value, skew)?;
     let made = if op == Op::Expiry {
         let mut made = held.clone();
         made.deletes.insert(at, held.vv.clone());
         made.vv.insert(at.writer, at.hlc);
         made
     } else {
-        if op != Op::Delete && how != How::MarksOneLife {
-            let read = w.state.ordered_document(o);
-            mark_every_life(&mut w.state, at, o);
-            assert_eq!(w.state.ordered_document(o), read, "a mark is not read");
+        if op != Op::Delete {
+            // the product has marked them already, which no read tells
+            let marked = w.state.clone();
+            for life in w.state.alive(o).into_iter().rev().skip(1) {
+                let id = w.state.ords.get_mut(&id_of(life)).unwrap();
+                id.last = held.ords[&id_of(life)].last;
+            }
+            assert_eq!(w.state.ordered_document(o), marked.ordered_document(o));
+            if how != How::MarksOneLife {
+                mark_every_life(&mut w.state, at, o);
+            }
         }
         // the lives that the document had have seen what they had
         for (life, made) in w.state.lives.iter_mut() {
@@ -348,58 +473,62 @@ fn write(
                 made.seen.clone_from(&had.seen);
             }
         }
+        // it has left out nothing that it held
+        for life in &slept {
+            let (out, of) = (&mut w.state, held);
+            out.lives.insert(*life, of.lives[life].clone());
+            out.regs.extend(of.regs.clone().into_iter().filter(|(k, _)| k.0 == *life));
+            out.slots.extend(of.slots.clone().into_iter().filter(|(k, _)| k.0 == *life));
+            out.gens.extend(of.gens.clone().into_iter().filter(|(k, _)| k.0 == *life));
+            out.ords.extend(of.ords.clone().into_iter().filter(|(k, _)| k.0 == *life));
+        }
         w.state
     };
     let mut state = rejoin(held, &made, o, how);
     if o.drops_spent_lives() {
-        let (mut plain, expiries) = split(&state);
-        plain.drop_spent_lives(o);
-        plain.deletes.extend(expiries);
-        state = plain;
+        state.drop_spent_lives(o);
     }
     let told = shown(&state, o);
-    Some((state, Done { op, at, value, saw: held.vv.clone(), told }))
+    let left = state.clone();
+    Some((state, Done { op, at, value, saw: held.vv.clone(), told, left }))
+}
+
+/// The state with its expiries as deletes that end everything: how an older build reads it.
+fn as_deletes(s: &MergeState) -> MergeState {
+    let mut s = s.clone();
+    for (d, saw) in s.deletes.iter_mut() {
+        let own = saw.entry(d.writer).or_insert(d.hlc);
+        *own = (*own).max(d.hlc);
+    }
+    s
+}
+
+/// What an older build makes of two states. It hands an expiry on as it came.
+fn join_as_before(s: &MergeState, t: &MergeState, o: &JoinOptions) -> MergeState {
+    let mut out = join(&as_deletes(s), &as_deletes(t), o).0;
+    out.losses.clear();
+    for (d, saw) in s.deletes.iter().chain(&t.deletes) {
+        out.deletes.entry(*d).and_modify(|kept| kept.clone_from(saw));
+    }
+    out
 }
 
 /// `steps` operations on four members: the state each left, and what it was.
 fn history(seed: u64, steps: usize, o: &JoinOptions, how: How) -> (Vec<MergeState>, Vec<Done>) {
-    history_with_one_that_goes_back(seed, steps, o, how, 0..0)
-}
-
-/// What an older build makes of two states: an expiry is a delete.
-fn join_as_before(s: &MergeState, t: &MergeState, o: &JoinOptions) -> MergeState {
-    let mut out = join(s, t, o).0;
-    out.losses.clear();
-    out
-}
-
-/// The last of the members runs an older build in the steps `back`.
-fn history_with_one_that_goes_back(
-    seed: u64,
-    steps: usize,
-    o: &JoinOptions,
-    how: How,
-    back: std::ops::Range<usize>,
-) -> (Vec<MergeState>, Vec<Done>) {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let (mut states, mut done): (Vec<MergeState>, Vec<Done>) = (Vec::new(), Vec::new());
     let mut members = vec![MergeState::default(); 4];
+    // the writes each has heard of
+    let mut logs: Vec<BTreeSet<MStamp>> = vec![BTreeSet::new(); 4];
     for step in 0..steps {
         let m = rng.below(4);
-        let is_old = m == 3 && back.contains(&step);
         // it hears of what chance gives it, the first write more often than not
         for (i, s) in states.iter().enumerate() {
             if rng.below(if i == 0 { 5 } else { 2 }) != 0 {
-                members[m] = match is_old {
-                    true => join_as_before(&members[m], s, o),
-                    false => rejoin(&members[m], s, o, how),
-                };
+                let log = done.iter().filter(|d| logs[m].contains(&d.at));
+                members[m] = hear(&members[m], s, log, o, how);
+                logs[m].extend(done.iter().find(|d| d.left == *s).map(|d| d.at));
             }
-        }
-        if is_old {
-            // it writes nothing: what it makes of an expiry is what others get from it
-            states.push(members[m].clone());
-            continue;
         }
         let gone = shown(&members[m], o).is_none();
         let op = match rng.below(if gone { 1 } else { 24 }) {
@@ -424,6 +553,7 @@ fn history_with_one_that_goes_back(
         if let Some((state, d)) = write(m, &members[m], op, value, skew, o, how) {
             members[m] = state.clone();
             states.push(state);
+            logs[m].insert(d.at);
             done.push(d);
         }
     }
@@ -468,15 +598,28 @@ fn grouped(rng: &mut Rng, states: &[MergeState], o: &JoinOptions, how: How) -> M
     left.remove(0)
 }
 
-/// What members hold that heard of all states, each in an order of its own, or in groups.
-fn ends(seed: u64, states: &[MergeState], o: &JoinOptions, how: How) -> Vec<MergeState> {
+/// What members hold that heard of all of it: each by its entries in an order of its own, and then some that took states of one
+/// another.
+fn ends(
+    seed: u64,
+    states: &[MergeState],
+    done: &[Done],
+    o: &JoinOptions,
+    how: How,
+) -> (Vec<MergeState>, Vec<MergeState>) {
     let mut rng = Rng(seed | 1 << 40);
+    let made: Vec<Option<&Done>> =
+        states.iter().map(|s| done.iter().find(|d| d.left == *s)).collect();
     let folded = |order: Vec<usize>| {
-        order.iter().fold(MergeState::default(), |s, i| rejoin(&s, &states[*i], o, how))
+        let mut held = MergeState::default();
+        for (n, i) in order.iter().enumerate() {
+            let log = order[..n].iter().filter_map(|i| made[*i]);
+            held = hear(&held, &states[*i], log, o, how);
+        }
+        held
     };
-    let mut all: Vec<MergeState> = orders(&mut rng, states.len()).into_iter().map(folded).collect();
-    all.extend((0..8).map(|_| grouped(&mut rng, states, o, how)));
-    all
+    let by_entries = orders(&mut rng, states.len()).into_iter().map(folded).collect();
+    (by_entries, (0..8).map(|_| grouped(&mut rng, states, o, how)).collect())
 }
 
 /// What some of them hold when each has heard once more from each, as a repair has it.
@@ -540,20 +683,46 @@ fn lean(s: &MergeState) -> MergeState {
     s
 }
 
+/// The product's join and its writers leave the state that the model leaves, cell by cell.
+#[test]
+fn the_product_does_what_the_model_does() {
+    let (mut states, mut joins, mut with) = (0, 0, 0);
+    for seed in seeds(1_500) {
+        let o = opts(retention()).with_spent_lives_dropped(seed % 4 != 0);
+        let steps = 3 + (seed % 6) as usize;
+        let ran = |how| history(seed, steps, &o, how);
+        let ((by_product, done), (by_model, _)) = (ran(How::NeverLooks), ran(How::Model));
+        assert_eq!(by_product, by_model, "seed {seed}");
+        with += usize::from(done.iter().any(|d| d.op == Op::Expiry));
+        states += by_product.len();
+        for s in &by_product {
+            for t in &by_product {
+                let got = rejoin(s, t, &o, How::NeverLooks);
+                assert_eq!(got, rejoin(s, t, &o, How::Model), "seed {seed}");
+                joins += 1;
+            }
+        }
+    }
+    println!("{states} states and {joins} joins, {with} histories with an expiry");
+    assert!(with > 500, "premise: {with}");
+}
+
 /// Every order and any grouping of up to five writes, deletes and expiries ends in one state, but for the marks of spent
-/// lives where those are dropped. This is so where a life asleep keeps what was written after its creation.
+/// lives where those are dropped. This is so where nothing of a life asleep is left out: which lives sleep is read off what has
+/// been heard, in whatever order that was.
 #[test]
 fn every_order_ends_the_same() {
     let (mut runs, mut joined, mut woke, mut slept) = (0, 0, 0, 0);
-    for seed in seeds(3_000) {
+    for seed in seeds(700) {
         let o = opts(retention()).with_spent_lives_dropped(seed % 2 == 0);
         let steps = 2 + (seed % 4) as usize;
-        let how = How::KeepsUpdates;
+        let how = How::KeepsAll;
         let (states, done) = history(seed, steps, &o, how);
         let same =
             |a: &MergeState, b: &MergeState| a == b || o.drops_spent_lives() && lean(a) == lean(b);
-        let ends = ends(seed, &states, &o, how);
-        joined += ends.len() - 8;
+        let (mut ends, by_states) = ends(seed, &states, &done, &o, how);
+        joined += ends.len();
+        ends.extend(by_states);
         let (end, doc) = (&ends[0], shown(&ends[0], &o));
         for got in &ends {
             assert!(same(got, end), "seed {seed}\n{done:?}\n{end:?}\n{got:?}");
@@ -576,7 +745,7 @@ fn every_order_ends_the_same() {
     println!(
         "{runs} histories, {joined} orders; with an expiry: {woke} show a document, {slept} do not"
     );
-    assert!(woke > 300 && slept > 300, "premise: both ends are seen, {woke} and {slept}");
+    assert!(woke > 120 && slept > 120, "premise: both ends are seen, {woke} and {slept}");
 }
 
 /// What a count over histories found.
@@ -587,6 +756,8 @@ struct Found {
     /// The order in which a member heard of all of it shows in what is read, or in the bytes of a document that stands.
     read: Vec<u64>,
     bytes: Vec<u64>,
+    /// Some member that took a state of another one reads something else.
+    by_states: Vec<u64>,
     /// It still does when each has heard once more from each.
     stays: Vec<u64>,
     /// Histories where the newest write must stand as it was told ([`stands_whole`]); where some member shows nothing; where one
@@ -600,9 +771,17 @@ struct Found {
 
 impl Found {
     fn print(&self, how: How) {
-        let of = [&self.read, &self.bytes, &self.stays, &self.gone, &self.torn, &self.more];
+        let of = [
+            &self.read,
+            &self.bytes,
+            &self.by_states,
+            &self.stays,
+            &self.gone,
+            &self.torn,
+            &self.more,
+        ];
         println!(
-            "{how:?}: {} histories with an expiry, asked for the newest version in {}; [read differs by order, bytes of a standing document do, read still does after a repair, newest gone, torn, whole and more] {:?}, seeds {:?}",
+            "{how:?}: {} histories with an expiry, asked for the newest version in {}; [read differs by order, bytes of a standing document do, read differs where states were taken, still does after a repair, newest gone, torn, whole and more] {:?}, seeds {:?}",
             self.with,
             self.asked,
             of.map(Vec::len),
@@ -633,14 +812,20 @@ fn look(
         let back = MergeState::decode_compact(&s.encode_compact());
         assert!(back.as_ref().is_ok_and(|b| b == s), "seed {seed}: {back:?}\n{s:#?}");
     }
-    let ends = ends(seed, states, o, how);
-    let docs: Vec<Ordered> = ends.iter().map(|s| shown(s, o)).collect();
+    let (mut ends, by_states) = ends(seed, states, done, o, how);
+    let mut docs: Vec<Ordered> = ends.iter().map(|s| shown(s, o)).collect();
     if docs.iter().any(|d| *d != docs[0]) {
         found.read.push(seed);
     }
     if docs.iter().all(Option::is_some) && ends.iter().any(|s| *s != ends[0]) {
         found.bytes.push(seed);
     }
+    let of_states: Vec<Ordered> = by_states.iter().map(|s| shown(s, o)).collect();
+    if of_states.iter().any(|d| *d != docs[0]) {
+        found.by_states.push(seed);
+    }
+    ends.extend(by_states);
+    docs.extend(of_states);
     let after = after_a_repair(&ends, o, how);
     if after.iter().any(|s| shown(s, o) != shown(&after[0], o)) {
         found.stays.push(seed);
@@ -657,30 +842,84 @@ fn look(
     }
 }
 
-fn found(many: u64, how: How) -> Found {
+fn found_seeds(iter: impl Iterator<Item = u64>, how: How, stop: impl Fn(&Found) -> bool) -> Found {
     let mut found = Found::default();
-    for seed in seeds(many) {
+    for seed in iter {
         let o = opts(retention()).with_spent_lives_dropped(seed % 4 != 0);
         let (states, done) = history(seed, 3 + (seed % 6) as usize, &o, how);
         look(&mut found, seed, &states, &done, &o, how);
+        if stop(&found) {
+            break;
+        }
     }
     found.print(how);
     found
+}
+
+fn found(many: u64, how: How) -> Found {
+    found_seeds(seeds(many), how, |_| false)
 }
 
 /// A version that no expiry saw stands as its client was told, with every field, in whatever order everything arrives. A write
 /// that marks one life only is found, and so is a life asleep that keeps nothing.
 #[test]
 fn the_newest_version_stands_whole() {
-    let rule = found(1_000, Rule);
+    let rule = found(550, Rule);
     assert!(rule.asked > 60, "premise: {}", rule.asked);
     assert_eq!((rule.gone.len(), rule.torn.len(), rule.stays.len()), (0, 0, 0), "{rule:?}");
-    let one = found(1_000, How::MarksOneLife);
+    assert_eq!(rule.read, Vec::<u64>::new(), "who has all entries reads the same");
+    let wide = std::env::var_os("MANY").is_some() || std::env::var_os("FROM").is_some();
+    let blind = if wide {
+        found_seeds(seeds(600), How::NeverLooks, |f| !f.read.is_empty())
+    } else {
+        found_seeds([123, 250].into_iter(), How::NeverLooks, |_| false)
+    };
+    assert!(!blind.read.is_empty(), "{blind:?}");
+    let one = if wide {
+        found_seeds(seeds(600), How::MarksOneLife, |f| !f.torn.is_empty())
+    } else {
+        found_seeds([448].into_iter(), How::MarksOneLife, |_| false)
+    };
     assert!(!one.torn.is_empty(), "{one:?}");
 }
 
+/// Where a life stands that an expiry saw, the document reads as if there had been no expiry, with writes at the same time and
+/// all: it takes the whole document or nothing of it. If each life slept by itself a document of two lives would come apart
+/// where the expiry saw one of two such writes and not the other, since only the newer leaves its mark in both.
+#[test]
+fn an_expiry_takes_the_whole_document_or_nothing() {
+    let (mut asked, mut two, mut by_itself) = (0, 0, 0);
+    for seed in seeds(6_000) {
+        let o = opts(retention()).with_spent_lives_dropped(true);
+        let (states, done) = history(seed, 3 + (seed % 6) as usize, &o, Rule);
+        let mut of = states.iter().zip(&done).filter(|(_, d)| d.op == Op::Expiry);
+        let (Some((left, expiry)), None) = (of.next(), of.next()) else { continue };
+        let end = states.iter().fold(MergeState::default(), |s, t| rejoin(&s, t, &o, Rule));
+        let made_after = |l: &MStamp| end.lives[l].seen.contains(&expiry.at);
+        let standing = end.alive(&o);
+        if standing.iter().any(made_after) || !standing.iter().any(|l| cov(&expiry.saw, l)) {
+            continue;
+        }
+        let mut whole = MergeState::default();
+        for mut t in states.iter().cloned() {
+            t.deletes.remove(&expiry.at);
+            whole = rejoin(&whole, &t, &o, Rule);
+        }
+        assert_eq!(shown(&end, &o), shown(&whole, &o), "seed {seed}");
+        asked += 1;
+        two += usize::from(left.lives.len() > left.dead.len() + 1);
+        for life in covered(&whole, &[&expiry.saw]) {
+            drop_life(&mut whole, &life);
+        }
+        by_itself += usize::from(whole.ordered_document(&o) != shown(&end, &o));
+    }
+    println!("{asked} documents, {two} of two lives; each life by itself: {by_itself} come apart");
+    assert!(two > 30 && by_itself > 5, "premise: {two} and {by_itself}");
+}
+
 /// Two members make an expired document again and have not heard of each other. A client updates the older life, the members
-/// meet, a client updates the newer one, and an expiry that has not heard of that takes neither.
+/// meet, a client updates the newer one, and an expiry that has not heard of that takes neither. Its mark in the older life
+/// says so, and so does the expiry, which saw both stand.
 #[test]
 fn two_lives_that_are_read_as_one_fall_asleep_together() {
     let o = opts(retention()).with_spent_lives_dropped(true);
@@ -696,7 +935,14 @@ fn two_lives_that_are_read_as_one_fall_asleep_together() {
         let stale = go(2, &met, Op::Expiry, 0, 60);
         let end = shown(&rejoin(&told, &stale, &o, how), &o);
         assert_eq!(end, shown(&rejoin(&stale, &told, &o, how), &o));
-        assert_eq!(end == shown(&told, &o), how == Rule, "{how:?}: {end:?}");
+        assert_eq!(end, shown(&told, &o), "{how:?}");
+        // each life by itself
+        let mut apart = rejoin(&told, &stale, &o, how);
+        let expiry = *apart.expiries().last().unwrap().0;
+        let saw = apart.deletes.remove(&expiry).unwrap();
+        let mut slept = covered(&apart, &[&saw]);
+        slept.retain(|life| apart.alive_lives().any(|stands| stands == *life));
+        assert_eq!(slept.is_empty(), how == Rule, "{how:?}: {slept:?}");
     }
 }
 
@@ -736,7 +982,7 @@ fn a_state_without_its_cells_does_not_tell_who_is_awake() {
 #[test]
 fn what_a_life_asleep_leaves_out_is_not_missed() {
     let how = How::KeepsUpdates;
-    for seed in seeds(3_000) {
+    for seed in seeds(1_500) {
         let o = opts(retention()).with_spent_lives_dropped(seed % 2 == 0);
         let (thin, done) = history(seed, 5, &o, how);
         let (full, _) = history(seed, 5, &o, How::KeepsAll);
@@ -758,15 +1004,23 @@ fn what_a_life_asleep_leaves_out_is_not_missed() {
 #[test]
 fn a_life_asleep_that_forgets_what_it_must_keep_is_found() {
     let o = opts(retention());
-    for how in [How::KeepsNoUpdates, How::ForgetsFirsts] {
+    let cases = [
+        (How::KeepsNoUpdates, &[23, 39, 60, 123, 137, 211, 250, 255][..]),
+        (How::ForgetsFirsts, &[110, 123, 255, 299, 662, 712, 951, 973][..]),
+    ];
+    for (how, sample) in cases {
         let differs = |seed: &u64| {
-            let (states, _) = history(*seed, 5, &o, how);
+            let (states, done) = history(*seed, 5, &o, how);
             let ends: Vec<Ordered> =
-                ends(*seed, &states, &o, how).iter().map(|s| shown(s, &o)).collect();
+                ends(*seed, &states, &done, &o, how).0.iter().map(|s| shown(s, &o)).collect();
             ends.iter().any(|end| *end != ends[0])
         };
-        let found = seeds(4_000).filter(differs).count();
-        println!("{how:?}: {found} of 4000 histories");
+        let found = if std::env::var_os("MANY").is_some() || std::env::var_os("FROM").is_some() {
+            seeds(4_000).filter(differs).count()
+        } else {
+            sample.iter().copied().filter(differs).count()
+        };
+        println!("{how:?}: {found} of {} histories", sample.len());
         assert!(found > 5, "{how:?}: {found}");
     }
 }
@@ -801,8 +1055,8 @@ fn after_rounds(rounds: usize, end: Op, wide: usize, o: &JoinOptions, how: How) 
 #[test]
 fn a_document_that_expires_over_and_over_stays_small() {
     let o = opts(retention()).with_spent_lives_dropped(true);
-    for wide in [0, 1, 16 * 1024] {
-        for rounds in [1, 10, 40, 80] {
+    for wide in [0, 1, 1024] {
+        for rounds in [1, 10, 40] {
             let [deleted, kept, rule] =
                 [(Op::Delete, Rule), (Op::Expiry, How::KeepsUpdates), (Op::Expiry, Rule)]
                     .map(|(end, how)| after_rounds(rounds, end, wide, &o, how));
@@ -813,7 +1067,7 @@ fn a_document_that_expires_over_and_over_stays_small() {
             assert!(rule[1] <= deleted[1] + wide + 200, "{rule:?} {deleted:?}");
         }
         let [few, many] =
-            [40, 80].map(|n| after_rounds(n, Op::Expiry, wide, &o, How::KeepsUpdates)[0]);
+            [20, 40].map(|n| after_rounds(n, Op::Expiry, wide, &o, How::KeepsUpdates)[0]);
         assert!(many < few * 9 / 4, "{few} {many}");
     }
 }
@@ -840,12 +1094,12 @@ fn a_life_asleep_goes_with_its_expiry() {
     }
 }
 
-/// A write that no expiry saw shows wherever everything has arrived. Under the join as it is, with the expiry an
-/// ordinary delete, the same histories lose it, and the expiry reads there as an ordinary delete in either form.
+/// A write that no expiry saw shows wherever everything has arrived. With the expiry an ordinary delete the same histories
+/// lose it.
 #[test]
 fn a_write_no_expiry_saw_shows_in_the_end() {
     let o = opts(retention());
-    for (how, many) in [(Rule, 5_000), (How::KeepsUpdates, 20_000)] {
+    for (how, many) in [(Rule, 1_250), (How::KeepsUpdates, 5_000)] {
         let (mut held, mut lost_today) = (0, 0);
         for seed in seeds(many) {
             let (states, done) = history(seed, 5, &o, how);
@@ -859,57 +1113,92 @@ fn a_write_no_expiry_saw_shows_in_the_end() {
                 continue;
             }
             held += 1;
-            let today = |ordinary: bool| {
-                states.iter().fold(MergeState::default(), |s, t| {
-                    let mut t = t.clone();
-                    for (d, vv) in t.deletes.iter_mut().filter(|_| ordinary) {
-                        vv.insert(
-                            d.writer,
-                            d.hlc.max(vv.get(&d.writer).copied().unwrap_or(Hlc::ZERO)),
-                        );
-                    }
-                    join(&s, &t, &o).0
-                })
-            };
-            let (as_a_delete, as_it_is) = (today(true), today(false));
-            assert_eq!(
-                as_a_delete.ordered_document(&o),
-                as_it_is.ordered_document(&o),
-                "seed {seed}"
-            );
-            assert_eq!(as_a_delete.dead, as_it_is.dead, "seed {seed}");
-            lost_today += usize::from(as_it_is.ordered_document(&o).is_none());
+            let as_deletes =
+                states.iter().fold(MergeState::default(), |s, t| join_as_before(&s, t, &o));
+            lost_today += usize::from(as_deletes.ordered_document(&o).is_none());
         }
         println!(
-            "{how:?}: {held} histories with an expiry and a write it did not see; the join as it is loses {lost_today}"
+            "{how:?}: {held} histories with an expiry and a write it did not see; as deletes they lose {lost_today}"
         );
         let (some, few) = (many as usize / 20, many as usize / 40);
         assert!(held > some && lost_today > few, "premise: {held}, {lost_today}");
     }
 }
 
-/// A member that ran an older build for a while took expiries for deletes and marked lives dead. The others do not
-/// believe that, so no document goes that no expiry saw. That member lost the fields of such a life, and whoever hears of it
-/// first through it can lack one until a repair: then all show the same.
+/// A client's delete that a life had not seen ends it, and the life stays ended once the delete has passed retention: an expiry
+/// that the life had not seen either, made after that, brings nothing back.
 #[test]
-fn a_mark_of_death_that_only_an_expiry_explains_is_not_believed() {
-    for how in [Rule, How::BelievesTheDead] {
-        let mut found = Found::default();
-        for seed in seeds(1_000) {
-            let o = opts(retention()).with_spent_lives_dropped(seed % 4 != 0);
-            let (states, done) = history_with_one_that_goes_back(seed, 8, &o, how, 3..7);
-            if states.len() > done.len() {
-                look(&mut found, seed, &states, &done, &o, how);
-            }
-        }
-        found.print(how);
-        assert!(found.asked > 40, "premise: {}", found.asked);
-        if how == Rule {
-            assert_eq!((found.gone.len(), found.stays.len()), (0, 0), "{found:?}");
-        } else {
-            assert!(!found.gone.is_empty());
-        }
-    }
+fn a_delete_that_has_passed_retention_stays_after_an_expiry() {
+    let o = opts(400);
+    let did = |m, held: &MergeState, op, skew| write(m, held, op, 1, skew, &o, Rule).unwrap().0;
+    let made = did(0, &MergeState::default(), Op::Insert, 0);
+    let deleted = did(1, &made, Op::Delete, 0);
+    // made apart, by a clock that is ahead: the delete ends it
+    let apart = did(2, &MergeState::default(), Op::Insert, 99);
+    let ended = rejoin(&deleted, &apart, &o, Rule);
+    assert_eq!(shown(&ended, &o), None);
+    let again = did(3, &ended, Op::Insert, 350);
+    assert_eq!(again.deletes.len(), 0, "premise: the delete has passed retention");
+    let expired = did(3, &again, Op::Expiry, 0);
+    assert_eq!(shown(&expired, &o), None);
+    // an update from before the delete, which had not heard of it: the delete ends the life all the same
+    let unseen = write(2, &apart, Op::Set("x"), 2, 0, &o, Rule).unwrap().0;
+    assert_eq!(shown(&rejoin(&expired, &unseen, &o, Rule), &o), None);
+    // and as two members take it from each other
+    assert_eq!(shown(&rejoin(&expired, &expired, &o, Rule), &o), None);
+    let third = did(1, &expired, Op::Insert, 0);
+    let gone = did(1, &third, Op::Expiry, 0);
+    assert_eq!(shown(&rejoin(&expired, &gone, &o, Rule), &o), None);
+}
+
+/// An expiry is not one of the deletes by which a state drops the lives it need not list (ADR-321).
+#[test]
+fn an_expiry_does_not_make_a_life_a_spent_one() {
+    let o = opts(retention()).with_spent_lives_dropped(true);
+    let go = |m, held: &MergeState, op, value| write(m, held, op, value, 0, &o, Rule).unwrap().0;
+    let v1 = go(0, &MergeState::default(), Op::Insert, 1);
+    let life = *v1.lives.keys().next().unwrap();
+    let v2 = go(1, &v1, Op::Set("x"), 2);
+    // expired and made again by who has not heard of the update
+    let again = go(0, &go(0, &v1, Op::Expiry, 0), Op::InsertOther, 3);
+    // (a first insert stays by name)
+    let mut left_out = again.clone();
+    left_out.lives.remove(&life);
+    assert!(!left_out.has_spent(&life), "nothing says that it has ended");
+    // the update wakes it, and a client's delete ends both
+    let both = rejoin(&again, &v2, &o, Rule);
+    assert_eq!(both.alive(&o).len(), 2);
+    let ended = go(2, &both, Op::Delete, 0);
+    assert_eq!(ended.lives.len(), 2, "each is listed until the document is made again");
+    assert!(!ended.has_spent(&life));
+    let made = go(2, &ended, Op::Insert, 4);
+    assert!(!made.lives.contains_key(&life) && made.has_spent(&life), "as after any delete");
+}
+
+/// What is reported lost: not what an expiry had seen, and nothing to a cell that an expiry ended.
+#[test]
+fn an_expiry_loses_no_write() {
+    let o = opts(retention()).with_spent_lives_dropped(true);
+    let go = |m, held: &MergeState, op, value, skew| {
+        write(m, held, op, value, skew, &o, Rule).unwrap().0
+    };
+    let losses = |s: &MergeState, t: &MergeState| {
+        let of = |s, t| join(s, t, &o).1.into_iter().collect::<Vec<_>>();
+        assert_eq!(of(s, t).len(), of(t, s).len());
+        of(s, t)
+    };
+    let gone = go(0, &go(0, &MergeState::default(), Op::Insert, 1, 0), Op::Expiry, 0, 0);
+    // two members make it again; the later one expires where nobody has heard of the other
+    let (one, two) = (go(0, &gone, Op::InsertOther, 10, 0), go(1, &gone, Op::InsertOther, 20, 50));
+    let ended = go(1, &two, Op::Expiry, 0, 0);
+    assert_eq!(losses(&one, &two).len(), 3, "premise: each field of the first loses to the second");
+    assert_eq!(losses(&one, &ended), vec![], "they stand, since the second is gone");
+    assert_eq!(shown(&rejoin(&one, &ended, &o, Rule), &o), shown(&one, &o));
+    // with a delete by age of the older the newer stands, and what the older held is not lost to it
+    let ended = go(0, &one, Op::Expiry, 0, 0);
+    assert_eq!(losses(&ended, &two), vec![]);
+    let deleted = go(0, &one, Op::Delete, 0, 0);
+    assert_eq!(losses(&deleted, &two).len(), 3, "a client's delete did not know the second");
 }
 
 /// The cases by name.

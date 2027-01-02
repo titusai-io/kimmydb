@@ -13,10 +13,11 @@
 //! The one path of an entry's append and of a replicated document, for a run of a thousand and for a single entry:
 //! [`ReplicatedTables::within`] is the set opened for one call.
 
-use kimmy_core::{CollectionId, Stamp};
+use kimmy_core::{CollectionId, OplogEntry, Stamp};
 use redb::{ReadableTable, ReadableTableMetadata, TableDefinition};
 
 use crate::capture::Table;
+use crate::codec;
 use crate::ended_marks::Floor;
 use crate::engine::{WriteTxn, note_figure, raise_version};
 use crate::error::Result;
@@ -179,6 +180,13 @@ impl<'t, 'e> ReplicatedTables<'t, 'e> {
 
     pub(crate) fn oplog(&mut self) -> Result<&mut Table<'t, &'static [u8], &'static [u8]>> {
         opened(self.txn, &mut self.open.oplog, tables::OPLOG)
+    }
+
+    /// The entry at `stamp`, if the log holds it.
+    pub(crate) fn entry(&mut self, stamp: &Stamp) -> Result<Option<OplogEntry>> {
+        let key = codec::oplog_key(stamp);
+        let found = self.oplog()?.get(key.as_slice())?;
+        found.map(|raw| codec::decode_oplog_entry(&key, raw.value())).transpose()
     }
 
     /// `OPLOG_HELD`.

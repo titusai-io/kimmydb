@@ -604,6 +604,9 @@ impl Writer {
     /// must equal every receiver's.
     fn finish(&mut self, st: MStamp, record: WriteRecord) -> Written {
         self.state.vv.insert(st.writer, st.hlc);
+        if record.kind != WriteKind::Delete {
+            self.state.mark_standing_lives(st, &self.opts);
+        }
         if self.opts.normalize_writes() {
             // The state is moved out before the join (no copy of it), so a panic in `join_into`
             // would leave this writer holding an empty state instead of the written one: the
@@ -893,6 +896,20 @@ impl Writer {
         stamp: &mut dyn FnMut() -> MStamp,
     ) -> Result<Option<Written>, StampError> {
         self.stamped(stamp, |w, m| w.write_delete_m(m))
+    }
+
+    /// The document has expired: end what this writer has seen of it, and nothing that it has not
+    /// ([`MergeState::asleep`]). `None` when no life is alive.
+    pub fn write_expiry(&mut self, skew: u64) -> Option<Written> {
+        self.ticking(skew, |w, m| w.write_expiry_m(m))
+    }
+
+    /// [`Writer::write_expiry`] with the stamp taken from `stamp`, as [`Writer::write_delete_stamped`] takes it.
+    pub fn write_expiry_stamped(
+        &mut self,
+        stamp: &mut dyn FnMut() -> MStamp,
+    ) -> Result<Option<Written>, StampError> {
+        self.stamped(stamp, |w, m| w.write_expiry_m(m))
     }
 
     /// The body of [`Writer::insert`], with the stamp from `m`.
@@ -1725,6 +1742,17 @@ impl Writer {
         let st = self.mint(m)?;
         self.state.vv.insert(st.writer, st.hlc);
         self.state.deletes.insert(st, self.state.vv.clone());
+        Some(self.finish(st, WriteRecord::new(WriteKind::Delete, None, Vec::new())))
+    }
+
+    /// The body of [`Writer::write_expiry`], with the stamp from `m`.
+    fn write_expiry_m(&mut self, m: &mut Mint<'_>) -> Option<Written> {
+        if self.state.alive(&self.opts).is_empty() {
+            return None;
+        }
+        let saw = self.state.vv.clone();
+        let st = self.mint(m)?;
+        self.state.deletes.insert(st, saw);
         Some(self.finish(st, WriteRecord::new(WriteKind::Delete, None, Vec::new())))
     }
 

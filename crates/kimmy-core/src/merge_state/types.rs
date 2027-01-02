@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::hlc::Hlc;
+use crate::hlc::{Hlc, Stamp};
 
 pub use crate::origin::{Epoch, Origin};
 
@@ -17,6 +17,12 @@ pub type WriterId = Origin;
 pub struct MStamp {
     pub hlc: Hlc,
     pub writer: WriterId,
+}
+
+impl From<Stamp> for MStamp {
+    fn from(stamp: Stamp) -> Self {
+        Self { hlc: stamp.hlc, writer: stamp.origin() }
+    }
 }
 
 /// A refused path: no segments, or a segment with a NUL byte.

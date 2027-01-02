@@ -65,7 +65,7 @@ pub use index_meta::{Enforcement, IndexField, IndexMeta};
 pub use oplog::{Issued, MAX_TOKEN_ORIGINS, OpKind, OplogEntry, ResumeToken};
 pub use origin::{Epoch, Origin};
 pub use partial::{PartialFilter, PartialOp, PartialView};
-pub use record::{DocRecord, document_of_body};
+pub use record::{DocRecord, Place, document_of_body};
 pub use summary_meta::{SummaryCompactionConfig, SummaryConfig, SummaryProviderConfig};
 pub use swap::{
     CollectionBind, CollectionReplacedDetail, MAX_PHYSICAL_NAME_LEN, OutCell, OutLoss,

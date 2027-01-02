@@ -68,6 +68,7 @@ mod codec;
 pub(crate) use codec::hash128;
 mod compact;
 mod counter;
+mod expiry;
 mod floor;
 mod join;
 mod late;
@@ -155,7 +156,7 @@ pub use ord::{
 pub use restamp::StampPlaces;
 pub use state::{
     Excess, Gen, Life, LifeKind, LossReceive, MAX_CONTRIBUTORS, MAX_TOTAL, MAX_WRITERS, MergeState,
-    ObsKey, OverCaps, Pair, Reg, Slot, Vv,
+    ObsKey, OverCaps, Pair, Reg, Slot, Vv, cov,
 };
 pub use state_at::{StateAtEntry, state_at};
 pub use types::{

@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::counter::Num;
+use super::expiry::{Expired, join_with_expiries};
 use super::loss_cut::{cap_losses, cut_fields, cut_value, within_cut};
 use super::ord::ord_join;
 use super::spent::dropped_by_a_side;
@@ -620,9 +621,22 @@ fn entries<K: Clone, V: Clone>(
 /// [`join_into`] with what the cap and the cut did. What is owned of `t` is moved: a member that
 /// takes in a document it does not have, or one with new fields, holds them once.
 pub(super) fn join_into_counted(
+    out: MergeState,
+    t: Cow<'_, MergeState>,
+    o: &JoinOptions,
+) -> (MergeState, BTreeSet<LossKey>, LossCounts) {
+    if out.has_expiry() || t.has_expiry() {
+        return join_with_expiries(out, t, o);
+    }
+    join_writes(out, t, o, &Expired::default())
+}
+
+/// The join of two states without expiries (ADR-335). The caller has taken them out, and `expired` says what they were.
+pub(super) fn join_writes(
     mut out: MergeState,
     t: Cow<'_, MergeState>,
     o: &JoinOptions,
+    expired: &Expired,
 ) -> (MergeState, BTreeSet<LossKey>, LossCounts) {
     let taken = t;
     let t = &*taken;
@@ -636,7 +650,11 @@ pub(super) fn join_into_counted(
     // set, and the deletes older than it from its deletes. Nothing else of it is filtered.
     let t_gone = |l: &MStamp| hf && l.hlc < h0 && t.dead.contains(l);
     let t_kept = |h: Hlc| !hf || h >= h0;
-    let spent = if o.drops_spent_lives() { dropped_by_a_side(&out, t, o) } else { Vec::new() };
+    let spent = if o.drops_spent_lives() {
+        dropped_by_a_side(&out, t, o, &expired.expiries)
+    } else {
+        Vec::new()
+    };
 
     // Union. `ok` is evaluated against the dead set of the moment, as in the model.
     for (l, v) in &t.lives {
@@ -696,6 +714,13 @@ pub(super) fn join_into_counted(
     let alive = Alive::new(&al);
 
     {
+        // A cell of a life that is asleep hides nothing: it is no competitor of any other.
+        let awake: Cow<'_, BTreeSet<MStamp>> = match expired.asleep.is_empty() {
+            true => Cow::Borrowed(&al),
+            false => Cow::Owned(al.difference(&expired.asleep).copied().collect()),
+        };
+        let al = &*awake;
+        let awake = Alive::new(al);
         // The cells of both sides, before the join.
         let s = Side { regs: &out.regs, slots: &out.slots, vv: &out.vv };
         let t_side = Side { regs: &t.regs, slots: &t.slots, vv: &t.vv };
@@ -705,7 +730,7 @@ pub(super) fn join_into_counted(
         // with its mutant switch.
         let insert_alive = std::cell::RefCell::new(None);
         let suppressed =
-            |l: &MStamp, r: &Reg| out.suppressed(l, r, &al, o, &mut insert_alive.borrow_mut());
+            |l: &MStamp, r: &Reg| out.suppressed(l, r, al, o, &mut insert_alive.borrow_mut());
 
         // (1) same-path register clashes: a register of s against a register of t,
         // concurrent by the version vectors. Two arrays are an `arrayClash`. Only a register
@@ -716,7 +741,7 @@ pub(super) fn join_into_counted(
         #[cfg(test)]
         super::work::bump(super::work::Counter::Visits, t_side.regs.len());
         for ((l, p), r) in t_side.regs {
-            if alive.has(l) && !cov(s.vv, &r.stamp) && !suppressed(l, r) {
+            if awake.has(l) && !cov(s.vv, &r.stamp) && !suppressed(l, r) {
                 by_path.entry(p).or_default().1.push(r);
             }
         }
@@ -724,7 +749,7 @@ pub(super) fn join_into_counted(
             #[cfg(test)]
             super::work::bump(super::work::Counter::Visits, s.regs.len());
             for ((l, p), r) in s.regs {
-                if alive.has(l)
+                if awake.has(l)
                     && !cov(t_side.vv, &r.stamp)
                     && !suppressed(l, r)
                     && let Some(group) = by_path.get_mut(p)
@@ -773,7 +798,7 @@ pub(super) fn join_into_counted(
                 }
                 let mut cells: Option<Vec<(&Path, MStamp, Held)>> = None;
                 for ((l, p), r) in a_st.regs {
-                    if !alive.has(l)
+                    if !awake.has(l)
                         || !r.value.is_plain()
                         || cov(b_st.vv, &r.stamp)
                         || suppressed(l, r)
@@ -785,13 +810,13 @@ pub(super) fn join_into_counted(
                             .regs
                             .iter()
                             .filter(|(k, r)| {
-                                alive.has(&k.0) && r.value.is_plain() && !suppressed(&k.0, r)
+                                awake.has(&k.0) && r.value.is_plain() && !suppressed(&k.0, r)
                             })
                             .map(|(k, r)| (&k.1, r.stamp, Held::Value(&r.value)))
                             .chain(
                                 b_st.slots
                                     .iter()
-                                    .filter(|(k, _)| alive.has(&k.0))
+                                    .filter(|(k, _)| awake.has(&k.0))
                                     .map(|(k, v)| (&k.1, v.stamp, Held::Total(v.total))),
                             )
                             .collect();
@@ -856,7 +881,7 @@ pub(super) fn join_into_counted(
         // the predicate suppresses, each reported (at least once) as an insertLost.
         for src in [&s, &t_side] {
             for (k, r) in src.regs {
-                if alive.has(&k.0) && suppressed(&k.0, r) {
+                if awake.has(&k.0) && suppressed(&k.0, r) {
                     new.insert(
                         key(LossKind::InsertLost, &k.1, r.stamp),
                         LossValue::Value(r.value.clone()),
@@ -1006,6 +1031,10 @@ pub(super) fn join_into_counted(
         }
     }
     for (k, v) in new {
+        // what an expiry had seen is not lost to another write
+        if cov(&expired.seen, &k.stamp) {
+            continue;
+        }
         let v = match v {
             LossValue::Value(x) => cut_value(&x, cut),
             LossValue::Fields(f) => cut_fields(&f, cut),

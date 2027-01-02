@@ -2637,7 +2637,7 @@ impl Engine {
         let key = doc_key(&id)?;
         let incoming = match &entry.body {
             Some(body) => DocRecord::live(entry.stamp, body.clone()),
-            None => DocRecord::tombstone_of(entry.stamp, &id),
+            None => DocRecord::tombstone_carrying(entry.stamp, &id, entry.meta.as_deref()),
         };
 
         // **One set of a document's vectors (`vector_set`).** A row of a vector collection is asked against the set this
@@ -2721,7 +2721,8 @@ impl Engine {
 
         let (violations, filings, moved) = {
             let existing = match tables.docs()?.get((coll.id.0, key.as_slice()))? {
-                Some(raw) => Some(codec::decode_doc_record(raw.value())?),
+                // (a live record has no `meta`, and a tombstone's is where it stands)
+                Some(raw) => Some(codec::decode_doc_record_with_meta(raw.value())?),
                 None => None,
             };
 
@@ -2735,7 +2736,7 @@ impl Engine {
                 true
             } else {
                 match &existing {
-                    Some(current) => incoming.stamp.wins_over(&current.stamp),
+                    Some(current) => incoming.wins_over(current),
                     None => true,
                 }
             };
@@ -3472,8 +3473,21 @@ impl Engine {
                 }
                 None => Default::default(),
             });
+            let writer = self.field_writer(coll)?;
+            // (a state that a page or a repair brings too: the entries it covers never come here)
+            if let Some(held) = &prior {
+                (other, _) = other.with_what_was_left_out(held, &writer.options(), |expiry| {
+                    let entry = tables.entry(&crate::vector_source::life_stamp(*expiry))?;
+                    let Some(entry) = entry else { return Ok(None) };
+                    let mut state = field_write::load(entry.meta.as_deref())?;
+                    if let Some(floor) = floor {
+                        state.drop_at_or_below(floor.cut());
+                    }
+                    Ok::<_, StorageError>(Some(state))
+                })?;
+            }
             let stored = existing.as_ref().and_then(|record| record.meta.as_deref());
-            let joined = field_write::join(self.field_writer(coll)?, stored, prior, other)?;
+            let joined = field_write::join(writer, stored, prior, other)?;
             self.count_loss_refusals(&crate::loss_pending::Refusals::of_join(&joined.loss_counts));
             if !joined.changed && !prior_thinned && existing.is_some() {
                 return self.field_entry_kept(tables, entry, position, false);

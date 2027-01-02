@@ -135,13 +135,15 @@ pub(crate) fn load(meta: Option<&[u8]>) -> Result<MergeState> {
         .map_err(|e| StorageError::Corrupt(format!("the merge state of a record: {e:?}")))
 }
 
-/// [`load`] for a delete, which needs none of the fields ([`MergeState::decode_without_cells`]).
-pub(crate) fn load_to_delete(meta: Option<&[u8]>) -> Result<MergeState> {
-    let meta = meta.ok_or_else(|| {
+/// [`load`] for a delete, which needs none of the fields ([`MergeState::decode_without_cells`]) but in a state that holds an
+/// expiry: only its cells tell which lives are awake ([`MergeState::asleep`]).
+pub(crate) fn load_to_delete(stored: Option<&[u8]>) -> Result<MergeState> {
+    let meta = stored.ok_or_else(|| {
         StorageError::Corrupt("a record of a field collection carries no merge state".into())
     })?;
-    MergeState::decode_without_cells(meta)
-        .map_err(|e| StorageError::Corrupt(format!("the merge state of a record: {e:?}")))
+    let state = MergeState::decode_without_cells(meta)
+        .map_err(|e| StorageError::Corrupt(format!("the merge state of a record: {e:?}")))?;
+    if state.has_expiry() { load(stored) } else { Ok(state) }
 }
 
 /// The newest wall time any origin of an entry's merged state has written: what U1 holds the entry's state to
@@ -165,7 +167,7 @@ pub(crate) fn state_holes(vv: &kimmy_core::merge_state::Vv, own: Origin) -> Vec<
 }
 
 pub(crate) fn m_stamp(s: Stamp) -> MStamp {
-    MStamp { hlc: s.hlc, writer: WriterId { node: s.node, epoch: s.epoch } }
+    s.into()
 }
 
 fn refused(what: &str, e: impl std::fmt::Display) -> StorageError {

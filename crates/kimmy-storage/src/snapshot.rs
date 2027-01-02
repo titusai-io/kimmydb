@@ -686,7 +686,7 @@ struct CarriedDelete {
     /// The stored key.
     key: Vec<u8>,
     stamp: Stamp,
-    /// The state a `field` document's delete keeps.
+    /// The state a `field` document's delete keeps, or the version that an expiry was decided on ([`kimmy_core::Place`]).
     meta: Option<Vec<u8>>,
     /// The `_id` its tombstone kept at the sender, if it kept one.
     id: Option<DocId>,
@@ -705,6 +705,13 @@ impl CarriedDelete {
                 id: tombstone.id.clone(),
             })
             .collect()
+    }
+
+    /// It as a tombstone of a `document` collection, without its `_id`.
+    fn record(&self) -> kimmy_core::DocRecord {
+        let mut record = kimmy_core::DocRecord::tombstone(self.stamp);
+        record.keep_the_version(self.meta.as_deref());
+        record
     }
 }
 
@@ -4418,7 +4425,7 @@ impl Engine {
             let existing = {
                 let docs = txn.open_table(tables::DOCS)?;
                 match docs.get((collection.id.0, tombstone.key.as_slice()))? {
-                    Some(raw) => Some(codec::decode_doc_record(raw.value())?),
+                    Some(raw) => Some(codec::decode_doc_record_with_meta(raw.value())?),
                     None => None,
                 }
             };
@@ -4431,7 +4438,8 @@ impl Engine {
                 recorded += 1;
                 continue;
             };
-            if !tombstone.stamp.wins_over(&current.stamp) {
+            let carried = tombstone.record();
+            if !carried.wins_over(&current) {
                 continue;
             }
             let Some(document) = current.document()? else {
@@ -4472,7 +4480,7 @@ impl Engine {
                 collection: collection.id,
                 doc_id: Some(id),
                 body: None,
-                meta: None,
+                meta: carried.meta,
             };
             if let RemoteApplied::Applied { id, violations, unkeyed, .. } =
                 self.apply_remote_in_txn(txn, &collection, &entry, Position::Hold)?
@@ -4613,12 +4621,12 @@ impl Engine {
         // past the bound reaches here, and is the page's stop, as on the live route (`apply_remote_in_txn`).
         self.refuse_if_past_the_bound(&tombstone.stamp, None)?;
         // The `_id` the sender's tombstone kept, if it names this key: a tombstone this member holds names the document too
-        let record = match &tombstone.id {
-            Some(id) if crate::docs::doc_key(id)? == tombstone.key => {
-                kimmy_core::DocRecord::tombstone_of(tombstone.stamp, id)
-            }
-            _ => kimmy_core::DocRecord::tombstone(tombstone.stamp),
-        };
+        let mut record = tombstone.record();
+        if let Some(id) = &tombstone.id
+            && crate::docs::doc_key(id)? == tombstone.key
+        {
+            record.body = kimmy_core::DocRecord::tombstone_of(tombstone.stamp, id).body;
+        }
         let mut docs = txn.open_table(tables::DOCS)?;
         crate::live_count::put_bare_tombstone(
             txn,

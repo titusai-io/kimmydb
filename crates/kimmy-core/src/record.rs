@@ -1,6 +1,7 @@
 //! The stored form of a document.
 
 use crate::hlc::Stamp;
+use crate::merge_state::{MStamp, MergeState};
 
 /// A document as it lives on disk.
 ///
@@ -37,10 +38,60 @@ pub struct DocRecord {
     pub body: Vec<u8>,
     /// The merge state of a `field` collection's document, in the compact form (a tombstone
     /// keeps it: the version vector runs through deletes). `None` for a `document`
-    /// collection, whose record is the version 1 bytes it always was. A record decoded by the
+    /// collection, whose record is the version 1 bytes it always was, but for the tombstone of an expiry: that names
+    /// the version the expiry was decided on ([`Place`]). A record decoded by the
     /// body-only reader carries `None` whatever was stored; only the reader that is named
     /// `with_meta` fills it.
     pub meta: Option<Vec<u8>>,
+}
+
+/// Where a version stands among those of its document in a `document` collection. The greatest is the document.
+///
+/// A write and a client's delete stand at their stamp. An expiry stands directly above the version it was decided on (ADR-335),
+/// whenever it was made: it ends that version and those that one beats, and loses to every other. Of two expiries the
+/// one of the newer version stands higher, and of one version the newer expiry.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Place {
+    version: Stamp,
+    expiry: Option<Stamp>,
+}
+
+impl Place {
+    /// The place of a write, or of a delete that names no version.
+    pub fn at(stamp: Stamp) -> Self {
+        Self { version: stamp, expiry: None }
+    }
+
+    /// The place of the delete at `stamp` that carries `meta`. An expiry carries the merge state [`Place::meta`] makes. What is
+    /// none, or names a version the expiry cannot have seen, is an ordinary delete's.
+    ///
+    /// That state holds the expiry and no life, which tells it from the state of a delete in a `field` collection: that lists
+    /// the lives it ended, and has no place here.
+    pub fn of_delete(stamp: Stamp, meta: Option<&[u8]>) -> Self {
+        meta.filter(|meta| meta.len() <= Self::META_MAX)
+            .and_then(|meta| MergeState::decode_compact(meta).ok())
+            .filter(|state| state.lives.is_empty() && state.deletes.len() == 1)
+            .and_then(|state| {
+                let (_, saw) = state.expiries().find(|(at, _)| **at == MStamp::from(stamp))?;
+                let (writer, hlc) = saw.iter().next().filter(|_| saw.len() == 1)?;
+                let version = Stamp::new(*hlc, writer.node, writer.epoch);
+                (version < stamp).then_some(Self { version, expiry: Some(stamp) })
+            })
+            .unwrap_or(Self::at(stamp))
+    }
+
+    /// More than [`Place::meta`] ever makes: what is longer need not be decoded.
+    const META_MAX: usize = 128;
+
+    /// What the delete of an expiry at `stamp` carries: the version it was decided on.
+    pub fn meta(stamp: Stamp, version: Stamp) -> Vec<u8> {
+        MergeState::of_expiry(stamp.into(), version.into()).encode_compact()
+    }
+
+    /// The version an expiry was decided on; `None` for anything else.
+    pub fn expired_version(&self) -> Option<Stamp> {
+        self.expiry.map(|_| self.version)
+    }
 }
 
 /// The document that is stored as `body`, value for value.
@@ -155,6 +206,35 @@ impl DocRecord {
         crate::DocId::try_from_bson(doc.get("_id")?).ok()
     }
 
+    /// The tombstone that the delete at `stamp` leaves in a `document` collection. It keeps what the delete `carried`, if that
+    /// names the version an expiry was decided on ([`Place`]).
+    pub fn tombstone_carrying(stamp: Stamp, id: &crate::DocId, carried: Option<&[u8]>) -> Self {
+        let mut tombstone = Self::tombstone_of(stamp, id);
+        tombstone.keep_the_version(carried);
+        tombstone
+    }
+
+    /// Keep what the delete `carried`, if that names the version an expiry was decided on.
+    pub fn keep_the_version(&mut self, carried: Option<&[u8]>) {
+        self.meta = carried
+            .filter(|_| Place::of_delete(self.stamp, carried).expired_version().is_some())
+            .map(<[u8]>::to_vec);
+    }
+
+    /// Where this record of a `document` collection stands. A tombstone must have been read with its `meta`.
+    pub fn place(&self) -> Place {
+        match self.deleted {
+            true => Place::of_delete(self.stamp, self.meta.as_deref()),
+            false => Place::at(self.stamp),
+        }
+    }
+
+    /// Whether this record takes the place of `held` in a `document` collection. A record never takes the place of the same
+    /// write.
+    pub fn wins_over(&self, held: &DocRecord) -> bool {
+        self.stamp != held.stamp && self.place() > held.place()
+    }
+
     /// The record with the merge state `meta` (compact bytes) attached.
     pub fn with_meta(mut self, meta: Vec<u8>) -> Self {
         self.meta = Some(meta);
@@ -175,11 +255,11 @@ impl DocRecord {
 
     /// Resolve a conflict between this record and an incoming one.
     ///
-    /// Returns the winner under last-writer-wins. This is the single place the
-    /// merge rule lives; replication, local writes, and repair all route
+    /// Returns the winner under last-writer-wins, by the [`Place`] of each. This is the single place the
+    /// merge rule of a `document` collection lives; replication, local writes, and repair all route
     /// through it so they cannot disagree.
     pub fn merge(self, incoming: DocRecord) -> DocRecord {
-        if incoming.stamp.wins_over(&self.stamp) { incoming } else { self }
+        if incoming.wins_over(&self) { incoming } else { self }
     }
 }
 
@@ -324,6 +404,57 @@ mod tests {
         // Same stamp means the same logical write; re-applying must not change
         // anything, which is what makes oplog replay idempotent.
         assert_eq!(a.clone().merge(b).body, b"first");
+    }
+
+    /// The record that an expiry at `ms` decided on the version at `saw` leaves.
+    fn expired(ms: u64, n: u8, saw: Stamp) -> DocRecord {
+        DocRecord::tombstone(stamp(ms, n)).with_meta(Place::meta(stamp(ms, n), saw))
+    }
+
+    /// The highest is the same whatever the order: each expiry directly above the version it was decided on.
+    #[test]
+    fn an_expiry_stands_directly_above_the_version_it_ended() {
+        let rising = [
+            rec(100, 1, "first"),
+            expired(900, 2, stamp(100, 1)),
+            expired(910, 1, stamp(100, 1)),
+            rec(100, 2, "at the same time"),
+            rec(200, 1, "not seen by the two"),
+            expired(300, 3, stamp(200, 1)),
+            rec(250, 1, "written before that one and not seen by it"),
+            DocRecord::tombstone(stamp(260, 1)),
+            rec(905, 1, "newest"),
+        ];
+        for (i, low) in rising.iter().enumerate() {
+            for (j, high) in rising.iter().enumerate() {
+                assert_eq!(high.wins_over(low), j > i, "{i} {j}");
+                assert_eq!(low.clone().merge(high.clone()), rising[i.max(j)], "{i} {j}");
+            }
+        }
+        assert_eq!(rising[1].place().expired_version(), Some(stamp(100, 1)));
+        assert_eq!(rising[7].place().expired_version(), None);
+    }
+
+    /// Bytes that are no such name, or a version that the expiry cannot have seen, make an ordinary delete.
+    #[test]
+    fn a_delete_that_names_no_version_stands_at_its_stamp() {
+        let at = stamp(500, 1);
+        let far = Place::meta(at, stamp(500, 2));
+        let other = Place::meta(stamp(501, 1), stamp(100, 1));
+        let good = Place::meta(at, stamp(100, 1));
+        assert_eq!(good.len(), 82);
+        let cut = good[..good.len() - 1].to_vec();
+        for meta in
+            [None, Some(vec![]), Some(b"no state".to_vec()), Some(cut), Some(far), Some(other)]
+        {
+            assert_eq!(Place::of_delete(at, meta.as_deref()), Place::at(at), "{meta:?}");
+            let kept = DocRecord::tombstone_carrying(at, &crate::DocId::Int64(1), meta.as_deref());
+            assert_eq!((kept.meta.as_ref(), kept.place()), (None, Place::at(at)));
+        }
+        let kept = DocRecord::tombstone_carrying(at, &crate::DocId::Int64(1), Some(&good));
+        assert_eq!(kept.meta, Some(good));
+        let bare = DocRecord::tombstone(at);
+        assert!(!kept.wins_over(&bare) && !bare.wins_over(&kept));
     }
 
     #[test]

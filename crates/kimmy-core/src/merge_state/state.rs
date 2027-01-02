@@ -798,7 +798,7 @@ impl MergeState {
 }
 
 /// The model's `cov`: is `stamp` covered by `vv`?
-pub(crate) fn cov(vv: &Vv, stamp: &MStamp) -> bool {
+pub fn cov(vv: &Vv, stamp: &MStamp) -> bool {
     vv.get(&stamp.writer).copied().unwrap_or(Hlc::ZERO) >= stamp.hlc
 }
 
@@ -893,21 +893,22 @@ impl MergeState {
     }
 
     pub(crate) fn alive_set(&self, ret: u64) -> BTreeSet<MStamp> {
+        let ends: Vec<&MStamp> = self.full_deletes().collect();
+        let asleep = if ends.len() == self.deletes.len() { BTreeSet::new() } else { self.asleep() };
         self.lives
             .iter()
             .filter(|(l, v)| {
                 !self.dead.contains(l)
-                    && self
-                        .deletes
-                        .keys()
-                        .all(|d| d.hlc < sub_ret(l.hlc, ret) || v.seen.contains(d))
+                    && !asleep.contains(l)
+                    && ends.iter().all(|d| d.hlc < sub_ret(l.hlc, ret) || v.seen.contains(d))
             })
             .map(|(l, _)| *l)
             .collect()
     }
 
-    /// The alive lives, in stamp order. A life is alive iff it is not dead and
-    /// every delete (inside retention of the life) is in its `seen`.
+    /// The alive lives, in stamp order. A life is alive iff it is not dead,
+    /// every delete (inside retention of the life) is in its `seen`, and no expiries put it to sleep
+    /// ([`MergeState::asleep`]).
     pub fn alive(&self, o: &JoinOptions) -> Vec<MStamp> {
         self.alive_set(o.retention).into_iter().collect()
     }

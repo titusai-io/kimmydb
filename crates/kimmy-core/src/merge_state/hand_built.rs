@@ -733,6 +733,9 @@ fn wild_state(cx: &mut Cx, u: &Uni) -> MergeState {
                         v.insert(wid(k), Hlc::new(1 + r.below(u.max_wall as usize) as u64, 0));
                     }
                 }
+                // a delete has seen itself; one that has not is an expiry (`expiry.rs`)
+                let own = v.entry(d.writer).or_insert(d.hlc);
+                *own = (*own).max(d.hlc);
                 v
             });
             s.deletes.insert(*d, v);

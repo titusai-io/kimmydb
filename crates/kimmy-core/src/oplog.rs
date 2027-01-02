@@ -188,13 +188,22 @@ pub struct OplogEntry {
     /// The writer's merge state of the document after this write, in the compact form, for an
     /// entry of a `field` collection: what a rewind joins and what a member that applies the
     /// entry joins into its own state. `None` for a `document` collection's entry, which then
-    /// encodes to the bytes it always did, on the wire and in the table. Binary, for the same
-    /// reason as `body`.
+    /// encodes to the bytes it always did, on the wire and in the table, but for an expiry's delete: that names the version
+    /// it was decided on ([`crate::Place::meta`]). Binary, for the same reason as `body`.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
     pub meta: Option<Vec<u8>>,
 }
 
 impl OplogEntry {
+    /// Where the version that the entry left stands in a `document` collection. The entry of a delete must have been read with
+    /// its `meta`, or with what of it names a version.
+    pub fn place(&self) -> crate::Place {
+        match self.kind {
+            OpKind::Delete => crate::Place::of_delete(self.stamp, self.meta.as_deref()),
+            _ => crate::Place::at(self.stamp),
+        }
+    }
+
     pub fn resume_token(&self) -> ResumeToken {
         ResumeToken::from_stamp(self.stamp)
     }

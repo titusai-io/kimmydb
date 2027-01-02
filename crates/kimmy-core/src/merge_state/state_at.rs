@@ -81,13 +81,24 @@ where
     let mut acc = MergeState::default();
     // The records that met a state with no life and no delete: applied after the next state that gives the fold a row.
     let mut parked: Vec<(LossKey, LossValue)> = Vec::new();
+    let held_to_the_floor = |meta: &MergeState| {
+        let mut state = meta.clone();
+        if let Some(floor) = floor {
+            state.drop_at_or_below(floor);
+        }
+        state
+    };
+    let states: Vec<(MStamp, &MergeState)> = chosen
+        .iter()
+        .filter_map(|(stamp, entry)| match entry {
+            StateAtEntry::Meta(meta) => Some((*stamp, *meta)),
+            StateAtEntry::Loss(..) => None,
+        })
+        .collect();
     for (stamp, entry) in chosen {
         match entry {
             StateAtEntry::Meta(meta) => {
-                let mut state = meta.clone();
-                if let Some(floor) = floor {
-                    state.drop_at_or_below(floor);
-                }
+                let state = held_to_the_floor(meta);
                 debug_assert!(
                     state.vv.is_empty()
                         || state
@@ -96,6 +107,11 @@ where
                             .any(|(writer, hlc)| acc.vv.get(writer).is_none_or(|held| held < hlc)),
                     "the entry at {stamp:?} carries a state the fold already covers: the history is not causally closed"
                 );
+                let entry = |at: &MStamp| {
+                    let found = states.binary_search_by_key(at, |(stamp, _)| *stamp).ok();
+                    Ok::<_, std::convert::Infallible>(found.map(|i| held_to_the_floor(states[i].1)))
+                };
+                let Ok((state, _)) = state.with_what_was_left_out(&acc, o, entry);
                 acc = join(&acc, &state, o).0;
                 if !acc.is_bare() {
                     for (key, val) in parked.drain(..) {
