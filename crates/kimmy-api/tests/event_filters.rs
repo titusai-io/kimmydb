@@ -1398,10 +1398,16 @@ async fn a_webhook_over_the_bound_can_be_made_smaller() {
     let (more, _) = long_list(2_100);
     assert_eq!(change(json!({ "filter": more })).await.status, 413);
     assert_eq!(change(json!({ "url": "http://127.0.0.1:9/other" })).await.status, 200);
-    assert_eq!(change(json!({ "filter": filter })).await.status, 200, "it is the same");
+    // What is over the whole share is refused whatever the webhook has now.
+    assert_eq!(change(json!({ "filter": filter })).await.status, 413, "it is the same");
     let (less, _) = long_list(1_900);
-    assert_eq!(change(json!({ "filter": less })).await.status, 200);
-    assert_eq!(change(json!({ "filter": filter })).await.status, 413, "that is more again");
+    assert_eq!(change(json!({ "filter": less })).await.status, 413, "less and still over");
+    // Anything that fits is taken while the other has more than all the room.
+    let (fits, _) = long_list(900);
+    assert_eq!(change(json!({ "filter": fits })).await.status, 200);
+    let (more, _) = long_list(950);
+    assert_eq!(change(json!({ "filter": more })).await.status, 503, "that is more again");
+    assert_eq!(change(json!({ "filter": fits })).await.status, 200, "it is the same");
     let (little, bytes) = long_list(400);
     assert!(bytes > 16 * 1024, "it is counted");
     assert_eq!(change(json!({ "filter": little })).await.status, 200);

@@ -447,6 +447,7 @@ pub async fn register(
     let (filter, filter_bytes) = match &request.filter {
         Some(value) => {
             let (filter_doc, filter) = crate::event_filter::EventFilter::from_json(value)?;
+            state.filter_memory().webhook_may_take(filter.held_bytes())?;
             (Some(filter_doc), filter.held_bytes())
         }
         None => (None, 0),
@@ -645,8 +646,9 @@ pub fn list(state: &SharedState, auth: &Auth, db: &str, coll: &str) -> Result<Va
 
 /// Refuse a filter of `bytes` for which the filters of the other registered subscriptions, those but
 /// `itself`, leave no room ([`crate::filter_memory`]). One that takes no more than that of `itself`
-/// does now is never refused: a member can have more of them than fit, and it must be possible to
-/// make them smaller. The guard is held until it has been committed.
+/// does now is not refused for the others: a member can have more of them than fit, and it must be
+/// possible to make them smaller. `bytes` is no more than the whole share, which was asked first.
+/// The guard is held until it has been committed.
 fn room_for_filter<'a>(
     state: &'a SharedState,
     meta: &kimmy_storage::CollectionMeta,
@@ -657,9 +659,16 @@ fn room_for_filter<'a>(
         return Ok(None);
     }
     let guard = state.webhook_filters_lock.lock();
+    let share = state.filter_memory().of_webhooks();
+    // A filter that is over the whole share by its values alone is not parsed: what is asked of it
+    // is only that it is over, and parsed it would take as much again as its record.
     let takes = |document: &Document| {
-        let raw = document.get_document("filter").ok();
-        let filter = raw.and_then(|raw| crate::event_filter::EventFilter::from_document(raw).ok());
+        let Ok(raw) = document.get_document("filter") else { return 0 };
+        let at_least = kimmy_query::filter::held_at_least(raw);
+        if at_least > share {
+            return at_least;
+        }
+        let filter = crate::event_filter::EventFilter::from_document(raw).ok();
         filter.map_or(0, |filter| counted(filter.held_bytes()))
     };
     if let Some(id) = itself
@@ -742,6 +751,7 @@ pub async fn update(
         PatchField::Clear => (PatchField::Clear, 0),
         PatchField::Set(value) => {
             let (filter_doc, filter) = crate::event_filter::EventFilter::from_json(value)?;
+            state.filter_memory().webhook_may_take(filter.held_bytes())?;
             (PatchField::Set(filter_doc), filter.held_bytes())
         }
     };
@@ -766,9 +776,12 @@ pub async fn update(
     };
 
     // Fast pre-check so unknown or cross-collection ids fail 404 before doing DNS/embed work.
-    let Some(existing) = state.engine.get(&meta, &key)?.filter(belongs) else {
+    let Some(mut existing) = state.engine.get(&meta, &key)?.filter(belongs) else {
         return Err(ApiError::not_found(format!("no webhook {id} on {db}.{coll}")));
     };
+    // Nothing below reads the filter that the webhook has now, and one of an earlier release can
+    // take a tenth of a small member. It goes before this request waits for anything.
+    existing.remove("filter");
     let was_semantic = existing.get_document("semantic").is_ok();
     // A caller lacking `Action::Search` must not redirect `url` or alter `filter` on an existing
     // semantic subscription (only clearing `semantic` removes semantic access). Re-checked inside

@@ -83,6 +83,16 @@ impl FilterMemory {
         }
     }
 
+    /// Refuse a filter of `bytes` that is over the whole share of the webhooks, whatever the
+    /// webhook it is for has now. It is asked before the stored record is read, which takes memory
+    /// of its own.
+    pub(crate) fn webhook_may_take(&self, bytes: usize) -> Result<(), ApiError> {
+        if counted(bytes) > self.webhooks {
+            return Err(too_large(bytes, self.webhooks, "the filters of all webhooks"));
+        }
+        Ok(())
+    }
+
     /// Whether a webhook may be registered whose filter takes `bytes`, beside those that are, which
     /// take what `registered` says. It is asked only for a filter that is not small.
     pub(crate) fn webhook_fits<E: Into<ApiError>>(
@@ -93,9 +103,7 @@ impl FilterMemory {
         if bytes < LIGHT_BYTES {
             return Ok(());
         }
-        if bytes > self.webhooks {
-            return Err(too_large(bytes, self.webhooks, "the filters of all webhooks"));
-        }
+        self.webhook_may_take(bytes)?;
         let registered = registered().map_err(Into::into)?;
         if registered.saturating_add(bytes) > self.webhooks {
             return Err(ApiError::memory_busy(format!(

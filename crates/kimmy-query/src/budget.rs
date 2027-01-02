@@ -346,7 +346,8 @@ pub(crate) fn in_hand_of_heap(heap: usize) -> usize {
     with_margin(std::mem::size_of::<Bson>().saturating_add(heap))
 }
 
-fn in_hand_heap(value: &Bson) -> usize {
+/// The heap of a value whose arrays are as long as they are.
+pub(crate) fn in_hand_heap(value: &Bson) -> usize {
     match value {
         Bson::Array(items) => in_hand_items(items),
         Bson::Document(d) => d.iter().fold(doc_frame(d.len()), |sum, (key, value)| {

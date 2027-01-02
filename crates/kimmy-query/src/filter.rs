@@ -13,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use crate::budget::{heap_block, kept_doc_heap, kept_heap, with_margin};
+use crate::budget::{heap_block, in_hand_heap, kept_doc_heap, kept_heap, with_margin};
 use crate::expr::{self, Expr, all_of, any_of};
 use crate::path;
 use kimmy_core::json_schema::Schema;
@@ -192,6 +192,48 @@ impl Filter {
             Filter::Expr(e) => e.check_complexity(max_depth, max_nodes, next, nodes),
         }
     }
+}
+
+/// No more than [`Filter::held_bytes`] of the filter that `doc` parses into, without parsing it:
+/// the values that the filter keeps as they are written, those of a comparison, an equality and a
+/// list, also inside `$and`, `$or` and `$nor`. All else counts for nothing, because of some the
+/// filter keeps nothing: `$bitsAllSet` with a list of positions is a number, `$exists` a boolean.
+pub fn held_at_least(doc: &Document) -> usize {
+    with_margin(std::mem::size_of::<Filter>() + values_at_least(doc))
+}
+
+/// [`held_at_least`] of the values alone.
+fn values_at_least(doc: &Document) -> usize {
+    let listed = |items: &[Bson]| {
+        // A member that is a pattern is kept compiled, and counts for nothing here.
+        let values = items.iter().filter(|item| !is_regex_shaped(item));
+        values.map(|v| std::mem::size_of::<Bson>() + in_hand_heap(v)).sum::<usize>()
+    };
+    let of_field = |value: &Bson| match value {
+        Bson::RegularExpression(_) => 0,
+        Bson::Document(of) if of.keys().next().is_some_and(|k| k.starts_with('$')) => of
+            .iter()
+            .map(|(op, arg)| match (op.as_str(), arg) {
+                ("$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte", v) => in_hand_heap(v),
+                ("$in" | "$nin", Bson::Array(items)) => listed(items),
+                // An `$all` of `$elemMatch` members is not a list of values.
+                ("$all", Bson::Array(items)) if !items.iter().any(is_elem_match_member) => {
+                    listed(items)
+                }
+                _ => 0,
+            })
+            .sum(),
+        v => in_hand_heap(v),
+    };
+    doc.iter()
+        .map(|(key, value)| match (key.as_str(), value) {
+            ("$and" | "$or" | "$nor", Bson::Array(branches)) => {
+                branches.iter().filter_map(Bson::as_document).map(values_at_least).sum()
+            }
+            (key, _) if key.starts_with('$') => 0,
+            (_, value) => of_field(value),
+        })
+        .sum()
 }
 
 /// [`Filter::heap_bytes`] of a condition.

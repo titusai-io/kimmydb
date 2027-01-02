@@ -597,8 +597,10 @@ and 200 MiB. The startup log says both: `filter memory: the filters of all open 
   room comes back when a stream ends, however it ends. Open it on another member, or with a smaller filter: a stream that filters
   by a long list of ids can read all events and choose from them itself.
 - **A webhook whose filter finds no room is not registered**, with the same answer. The other filters that count are those of the
-  whole cluster, since a registration reaches every member. A change to a webhook that does not make its filter larger is never refused for this, so
-  where there are too many of an earlier release each can still be made smaller, changed in any other way, or removed.
+  whole cluster, since a registration reaches every member. A filter that is larger than the whole share is always refused with
+  `413 payload_too_large`, also when it is the one that the webhook has. One that fits the share and takes no more than the webhook's filter does now
+  is never refused for the others. So where an earlier release has left too many webhooks, or too large ones, each can still be changed in any way that
+  leaves its filter out, be given a filter that fits the share and is no larger than its own, or be removed.
 - **A registered webhook is never dropped for this.** A member that has more of them than it has room for keeps the filters that fit, reads
   each of the others from its registration when its events are due, and lets it go again. Those deliveries are slower, and none is skipped.
 - A filter that takes more than the whole share is refused with `413 payload_too_large`, because waiting would not help.

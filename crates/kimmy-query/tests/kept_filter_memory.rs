@@ -10,7 +10,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use bson::Document;
-use kimmy_query::filter::{Filter, SearchScope, matches, parse_subscription_filter};
+use kimmy_query::filter::{Filter, SearchScope, held_at_least, matches, parse_subscription_filter};
 
 struct Counting;
 
@@ -241,6 +241,9 @@ fn a_kept_filter_takes_no_more_than_it_is_counted_for() {
             "{name:20} {:7} bytes of JSON hold {holds:9}, counted {figure:9}: {of:.2}",
             text.len()
         );
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let at_least = held_at_least(&bson::serialize_to_document(&json).unwrap());
+        assert!(at_least <= figure, "{name}: at least {at_least}, counted {figure}");
         if of < 1.0 || of > most {
             wrong.push(format!("{name}: {of:.2}"));
         }
