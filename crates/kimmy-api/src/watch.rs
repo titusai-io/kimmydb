@@ -1701,8 +1701,17 @@ mod tests {
         const FIGURES: &[&str] = &["for_each_doc_or_undecodable"];
         // Requests about subscriptions, which ask of the state as it stands, as any request does. A registration reads the
         // collection, its removal time and the version vector for the seed that it writes, and its commit takes whatever
-        // they told of to the disk with it.
-        const REQUESTS: &[&str] = &["create_collection", "removal_time", "version_vector"];
+        // they told of to the disk with it. A change and a listing ask how long a stored registration is, for how much room
+        // reading it needs (`stored_len`, `for_each_body`), and a listing and a removal read of it no more than they answer
+        // from or check (`for_each_body`, `with_body`).
+        const REQUESTS: &[&str] = &[
+            "create_collection",
+            "for_each_body",
+            "removal_time",
+            "stored_len",
+            "version_vector",
+            "with_body",
+        ];
         // Of the process and not of the store.
         const NO_STATE: &[&str] = &[
             "as_ref",

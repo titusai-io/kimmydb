@@ -43,6 +43,8 @@ const STOP_AWARE_WALKS: &[&str] = &[
     // The collections table, read whole to find the stages that stand: the unbound stages' measure, which serves no client.
     "unbound_stages::stage_physicals_in",
     "docs::Engine::for_each_doc_or_undecodable_in",
+    // The registry of webhooks, read undecoded for its listing.
+    "docs::Engine::for_each_body",
     "docs::Engine::for_each_version_after",
     // Summary worker coverage scans of live documents with full RecordView metadata.
     "summaries::Engine::for_each_doc_view",

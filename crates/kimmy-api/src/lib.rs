@@ -197,7 +197,7 @@ pub fn state_with_all_policies(
         aggregate_memory: std::sync::OnceLock::new(),
         request_memory: std::sync::OnceLock::new(),
         filter_memory: std::sync::OnceLock::new(),
-        webhook_filters_lock: parking_lot::Mutex::new(()),
+        webhook_filters_lock: tokio::sync::Mutex::new(()),
         page_memory: std::sync::OnceLock::new(),
         out_stage_budget: parking_lot::Mutex::new(None),
         max_semantic_subscriptions: std::sync::OnceLock::new(),

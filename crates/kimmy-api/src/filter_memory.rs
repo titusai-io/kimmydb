@@ -25,8 +25,9 @@ pub(crate) const LIGHT_BYTES: usize = 16 * 1024;
 /// MiB, and all that a member can read at one time are no burden to it.
 const SHORT_RECORD: usize = 256 * 1024;
 
-/// What a decoded record takes for each byte of it stored, at the most: a list of short lists is
-/// some twelve times, one of empty lists less than this.
+/// What a change takes room for, for each byte of the record as it is stored. It is a figure for
+/// the shapes that are common and no upper bound: decoded, a list of numbers or of short lists is
+/// some ten times its bytes, one of short documents up to some forty.
 const DECODED_PER_STORED: usize = 16;
 
 /// What a filter that takes `bytes` is counted for.

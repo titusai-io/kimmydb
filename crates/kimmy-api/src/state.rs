@@ -183,7 +183,7 @@ pub struct AppState {
     pub(crate) filter_memory: std::sync::OnceLock<Arc<crate::filter_memory::FilterMemory>>,
     /// Held from the count of the registered webhooks' filters to the commit of another large one,
     /// so that two registered at one time are not both let in where there is room for one.
-    pub(crate) webhook_filters_lock: parking_lot::Mutex<()>,
+    pub(crate) webhook_filters_lock: tokio::sync::Mutex<()>,
     /// What the pages of documents of all `find`s may take together (ADR-322).
     pub(crate) page_memory: std::sync::OnceLock<crate::limits::PageMemory>,
     /// What a replacing `$out` is given to bind its stage in, in place of what its request has left, for the tests that need a

@@ -539,6 +539,25 @@ impl Engine {
         Ok(docs.get((coll.id.0, key.as_slice()))?.map(|raw| raw.value().len()))
     }
 
+    /// What `f` makes of the body of a live document as it is stored, `None` where there is none:
+    /// for one who needs a field or two of a long record, which decoded takes many times its bytes.
+    pub fn with_body<T>(
+        &self,
+        coll: &CollectionMeta,
+        id: &DocId,
+        f: impl FnOnce(Option<&[u8]>) -> T,
+    ) -> Result<T> {
+        let key = doc_key(id)?;
+        let txn = self.db().begin_read()?;
+        let docs = txn.open_table(tables::DOCS)?;
+        let raw = docs.get((coll.id.0, key.as_slice()))?;
+        let body = match &raw {
+            Some(raw) => codec::doc_record_live_body(raw.value())?,
+            None => None,
+        };
+        Ok(f(body))
+    }
+
     /// [`Self::get`] in a read transaction the caller holds.
     pub(crate) fn get_in(
         txn: &redb::ReadTransaction,
@@ -708,6 +727,25 @@ impl Engine {
         F: FnMut(&[u8], Option<Document>) -> Result<bool>,
     {
         self.for_each_doc_or_undecodable_in(&self.db().begin_read()?, coll, scope, f)
+    }
+
+    /// The body of every live document in `coll` as it is stored, undecoded, in the order of the
+    /// keys: for a walk over long records that needs little of each. Return `false` from `f` to
+    /// stop.
+    pub fn for_each_body<F>(&self, coll: &CollectionMeta, scope: WalkScope, mut f: F) -> Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<bool>,
+    {
+        let txn = self.db().begin_read()?;
+        let docs = open_walk_table(&txn, tables::DOCS, self.walk(scope))?;
+        for entry in docs.range(doc_range_after(coll.id, None))? {
+            let (_, value) = entry?;
+            let Some(body) = codec::doc_record_live_body(value.value())? else { continue };
+            if !f(body)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// [`Engine::for_each_doc_or_undecodable`] in `txn`.

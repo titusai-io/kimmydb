@@ -1384,8 +1384,9 @@ async fn list_webhooks(
     State(state): State<SharedState>,
     auth: Auth,
     Path((db, coll)): Path<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(crate::webhooks::list(&state, &auth, &db, &coll)?))
+) -> Result<impl IntoResponse, ApiError> {
+    let text = crate::webhooks::listing(&state, &auth, &db, &coll).await?;
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], text))
 }
 
 async fn update_webhook(
