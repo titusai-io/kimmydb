@@ -1699,6 +1699,7 @@ const WRITERS: &[(&str, Told)] = &[
     ("vectors.rs::put_vectors_of_a_client_many", Told::Entry),
     ("docs.rs::replace_in_txn", Told::Entry),
     ("docs.rs::delete_in_txn", Told::Entry),
+    ("docs.rs::delete_undecodable", Told::Entry),
     ("modify.rs::write_chosen", Told::Entry),
     ("docs.rs::apply_remote_over", Told::EntryOrMark),
     ("docs.rs::apply_field_over", Told::EntryOrMark),

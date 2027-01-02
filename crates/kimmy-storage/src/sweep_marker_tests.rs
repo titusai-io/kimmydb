@@ -3440,7 +3440,7 @@ fn a_clients_vector_of_a_document_of_its_id_alone_is_refused_where_the_drop_was_
 ///
 /// | Where | A document's row | A vector collection's row |
 /// |---|---|---|
-/// | `docs.rs`, three local writes; `modify.rs`, one | the write's own entry | this member's own writes of vectors |
+/// | `docs.rs`, four local writes; `modify.rs`, one | the write's own entry | this member's own writes of vectors |
 /// | `docs.rs`, the replicated apply, policy `document` | its entry, under a newer stamp | **the mark, judged at commit** |
 /// | `docs.rs`, a loss record relayed | the held body is kept | the same |
 /// | `docs.rs`, the apply under merge policy `field` | a new place, or the mark | no vector collection is `field` |
@@ -3454,7 +3454,7 @@ fn a_clients_vector_of_a_document_of_its_id_alone_is_refused_where_the_drop_was_
 #[test]
 fn every_writer_of_the_documents_table_is_listed() {
     let listed: std::collections::BTreeMap<String, usize> = [
-        ("docs.rs", 6),
+        ("docs.rs", 7),
         ("engine.rs", 1),
         ("late_drop.rs", 4),
         ("live_count.rs", 2),
